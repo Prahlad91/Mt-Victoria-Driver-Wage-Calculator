@@ -487,9 +487,24 @@ function AssocChartCard() {
     setFileError(null)
     setUploading(true)
     try {
-      const form = new FormData(); form.append('file', file)
       if (!ctx.adminPassword) {
         throw new Error('Admin sign-in required to upload the chart. Click "🔐 Admin" in the header to sign in.')
+      }
+      const form = new FormData()
+      if (/\.(jpe?g|png|webp|bmp)$/i.test(file.name)) {
+        const { createWorker, PSM } = await import('tesseract.js')
+        const worker = await createWorker('eng')
+        try {
+          await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK })
+          const { data: { text } } = await worker.recognize(file, { rotateAuto: true })
+          if (!text.trim()) throw new Error('No chart text found. Try a clearer image, Excel, or CSV.')
+          form.append('file', new Blob([text], { type: 'text/plain' }), file.name)
+          form.append('browser_ocr', 'true')
+        } finally {
+          await worker.terminate()
+        }
+      } else {
+        form.append('file', file)
       }
       const r = await fetch('/api/admin/upload-chart', {
         method: 'POST',

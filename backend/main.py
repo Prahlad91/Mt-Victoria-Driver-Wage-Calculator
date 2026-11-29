@@ -1,7 +1,7 @@
 """FastAPI application entry point — Mt Victoria Driver Wage Calculator.
 PRD ref: Section 7 (Functional Requirements), Solution Design Section 4.2"""
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Query, Depends, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from typing import Optional
@@ -592,6 +592,7 @@ async def admin_upload_schedule(
 @app.post("/api/admin/upload-chart", response_model=ParseAssocChartResponse)
 async def admin_upload_chart(
     file: UploadFile = File(...),
+    browser_ocr: bool = Form(False),
     x_admin_password: Optional[str] = Header(None, alias="X-Admin-Password"),
     x_admin_token:    Optional[str] = Header(None, alias="X-Admin-Token"),
 ):
@@ -599,7 +600,7 @@ async def admin_upload_chart(
     _require_admin(x_admin_password, x_admin_token)
     content = await file.read()
     try:
-        parsed = parse_assoc_chart_file(content, filename=file.filename or "chart")
+        parsed = parse_assoc_chart_file(content, filename=file.filename or "chart", browser_ocr=browser_ocr)
     except ValueError as e:
         raise HTTPException(status_code=415, detail=str(e))
     except RuntimeError as e:

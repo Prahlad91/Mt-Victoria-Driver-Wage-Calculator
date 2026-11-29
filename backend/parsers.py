@@ -1701,7 +1701,7 @@ def _parse_csv_text(text: str) -> tuple[dict, list[str]]:
     return chart, warnings
 
 
-def parse_assoc_chart_file(file_bytes: bytes, filename: str) -> 'ParseAssocChartResponse':
+def parse_assoc_chart_file(file_bytes: bytes, filename: str, *, browser_ocr: bool = False) -> 'ParseAssocChartResponse':
     """Parse an Assoc/Un-assoc Payments Chart from a CSV, PDF, PNG, JPG, etc.
 
     v3.25 — handles rotated images and image-only PDFs transparently:
@@ -1717,7 +1717,10 @@ def parse_assoc_chart_file(file_bytes: bytes, filename: str) -> 'ParseAssocChart
     warnings: list[str] = []
     chart: dict = {}
 
-    if ext in ('csv', 'txt'):
+    if browser_ocr:
+        chart, warnings = _parse_chart_text(file_bytes.decode('utf-8'))
+
+    elif ext in ('csv', 'txt'):
         text = file_bytes.decode('utf-8', errors='replace')
         chart, warnings = _parse_csv_text(text)
 
