@@ -74,7 +74,7 @@ DATA_DIR = Path(__file__).parent / "data"
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "3.31.0"}
+    return {"status": "ok", "version": "3.31.0", "commit": os.getenv("RENDER_GIT_COMMIT")}
 
 
 # ─── v3.31: Driver authentication (employee ID → JWT) ───────────────────────
