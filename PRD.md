@@ -1,7 +1,7 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.61
+**Version:** 3.62
 **Date:** June 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
@@ -511,7 +511,7 @@ v3.10 introduced the mechanism (initially clearing `LS_WD` + `LS_WE` only after 
 - **Image** (.png / .jpg / .webp / .tiff) — client-side Tesseract.js OCR (no server dependency). Canvas pre-processing applied: greyscale 100% + contrast 160% + 2× scale if width < 2000px. PSM 6 (uniform block) for table accuracy.
 
 **UI:**
-- Table shows all 32 diagrams grouped by Weekday (3151–3168) and Weekend (3651–3664) sections.
+- Table shows only diagrams in the active chart, grouped into Weekday and Weekend sections. Missing diagrams are not shown as placeholder rows.
 - 8 columns: Diagram | Distance (km) | Un-assoc mins | Un-assoc hrs | Assoc payment mins | Assoc payment hrs | Assoc Calc mins | Build Up mins.
 - Rows with non-zero values highlighted blue; Build Up > 0 highlighted green (bold).
 - **⬇ Download CSV template** button — includes a `distance_km` column.
@@ -1085,7 +1085,7 @@ Cards use a **card-header / card-body** structure. Each card has a step-indicato
 - After loading: roster source badge + KM auto-fill indicator + date chips showing fortnight dates
 
 **Step 3 — Assoc/Un-assoc chart, payslip and legacy uploads**
-- **Assoc / Un-assoc Payments Chart card** (new v3.12) — upload updated depot chart (CSV / PDF / image); 7-column table shows all 32 diagrams; Build Up column highlighted green; CSV template download (§6.11)
+- **Assoc / Un-assoc Payments Chart card** — upload the depot chart and view its diagram rows; positive Build Up values are highlighted green (§6.11).
 - Payslip upload card (for comparison)
 - Legacy fortnight roster PDF card (for sign-on/sign-off pre-fill)
 
@@ -1231,6 +1231,7 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 3.62 | November 2026 | **Remove placeholder chart rows.** Display only diagrams in the active assoc/unassoc chart. |
 | 3.61 | November 2026 | **Reconstruct photographed chart rows from OCR positions.** Keep distance and payment values aligned even when table borders split OCR text lines. |
 | 3.60 | November 2026 | **Restore browser OCR for chart photos.** The server parses and publishes the extracted rows, retaining distance and build-up fields without requiring a server OCR executable for browser-supported images. |
 | 3.59 | November 2026 | **Assoc/un-assoc eligibility uses chart distance and actual shift minutes.** Positive Build Up mins qualifies the diagram for comparison; only the gap below Assoc Calc mins is paid at base rate, and only if driver-entered kilometres meet the chart distance. **Public-holiday WOBOD:** each holiday segment earns 250% primary plus 50% loading, even when it falls after midnight on a weekday. |

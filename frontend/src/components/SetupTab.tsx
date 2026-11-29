@@ -449,19 +449,6 @@ function AdminProvidedRow({ label, detail }: { label: string; detail: string | n
 
 // ── AssocChartCard ──────────────────────────────────────────────────────────────
 
-// Hardcoded baseline rows for the chart table.  Any diagram from the uploaded
-// chart that is NOT in these lists is appended dynamically at render time so
-// newly-added depot diagrams are never silently swallowed.
-const ALL_WEEKDAY_DIAGS = [
-  '3151','3152','3153','3154','3155','3156','3157','3158',
-  '3159','3160','3161','3162','3163','3164','3165','3166','3167','3168',
-  '3169','3170','3171',  // v3.38 fix: were missing from the list
-]
-const ALL_WEEKEND_DIAGS = [
-  '3651','3652','3653','3654','3655','3656','3657','3658',
-  '3659','3660','3661','3662','3663','3664',
-]
-
 function AssocChartCard() {
   const ctx = useFortnightContext()
   const [fileError,  setFileError]  = useState<string | null>(null)
@@ -469,17 +456,9 @@ function AssocChartCard() {
   const [saved,      setSaved]      = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
-  // Merge hardcoded baseline with any extra diagrams from the loaded chart so
-  // newly-added depot diagrams are never silently hidden (v3.38 fix for 3169/3171).
-  const chartKeys = Object.keys(ctx.assocChart)
-  const weekdayDiags = [...new Set([
-    ...ALL_WEEKDAY_DIAGS,
-    ...chartKeys.filter(d => /^3[1-5]\d\d$/.test(d)),
-  ])].sort()
-  const weekendDiags = [...new Set([
-    ...ALL_WEEKEND_DIAGS,
-    ...chartKeys.filter(d => /^3[6-9]\d\d$/.test(d)),
-  ])].sort()
+  const chartRows = Object.entries(ctx.assocChart).sort(([a], [b]) => a.localeCompare(b))
+  const weekdayRows = chartRows.filter(([diag]) => /^3[1-5]\d\d$/.test(diag))
+  const weekendRows = chartRows.filter(([diag]) => /^3[6-9]\d\d$/.test(diag))
 
   function markSaved() { setSaved(true); setTimeout(() => setSaved(false), 2500) }
 
@@ -622,16 +601,15 @@ function AssocChartCard() {
           </tr>
         </thead>
         <tbody>
-          <tr>
+          {weekdayRows.length > 0 && <tr>
             <td colSpan={8} style={{
               fontWeight:600, background:'var(--blue-bg)', color:'var(--blue-text)',
               padding:'3px 8px', fontSize:10, letterSpacing:'0.05em', textTransform:'uppercase',
             }}>
-              Weekday diagrams (3151–3171+)
+              Weekday diagrams
             </td>
-          </tr>
-          {weekdayDiags.map(diag => {
-            const entry = ctx.assocChart[diag] ?? { unAssocMins: 0, assocPaymentMins: 0 }
+          </tr>}
+          {weekdayRows.map(([diag, entry]) => {
             const nonZero = entry.unAssocMins > 0 || entry.assocPaymentMins > 0 || (entry.buildUpMins ?? 0) > 0
             return (
               <tr key={diag} style={nonZero ? {background:'var(--blue-bg)'} : undefined}>
@@ -649,16 +627,15 @@ function AssocChartCard() {
               </tr>
             )
           })}
-          <tr>
+          {weekendRows.length > 0 && <tr>
             <td colSpan={8} style={{
               fontWeight:600, background:'var(--blue-bg)', color:'var(--blue-text)',
               padding:'3px 8px', fontSize:10, letterSpacing:'0.05em', textTransform:'uppercase',
             }}>
-              Weekend diagrams (3651–3664+)
+              Weekend diagrams
             </td>
-          </tr>
-          {weekendDiags.map(diag => {
-            const entry = ctx.assocChart[diag] ?? { unAssocMins: 0, assocPaymentMins: 0 }
+          </tr>}
+          {weekendRows.map(([diag, entry]) => {
             const nonZero = entry.unAssocMins > 0 || entry.assocPaymentMins > 0 || (entry.buildUpMins ?? 0) > 0
             return (
               <tr key={diag} style={nonZero ? {background:'var(--blue-bg)'} : undefined}>
