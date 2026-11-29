@@ -44,6 +44,27 @@ def test_browser_ocr_upload_keeps_original_filename_and_payment_fields(monkeypat
     }
 
 
+def test_browser_ocr_rebuilds_skewed_rows_and_does_not_infer_missing_build_up():
+    lines = ["level\tleft\ttop\twidth\theight\ttext"]
+    for y, row in [
+        (100, ("3660", "7:39", "283.928", "3:37", "", "8:00", "11:37", "+3:58")),
+        (130, ("3661", "8:58", "312.231", "", "", "9:00", "9:00", "")),
+        (160, ("3662", "8:59", "312.231", "", "", "9:00", "9:00", "+0;")),
+    ]:
+        for col, word in reversed(list(zip((0, 2, 3, 4, 5, 6, 7, 8), row))):
+            if word:
+                lines.append(f"5\t{100 + col * 100}\t{y - col * 3}\t30\t14\t{word}")
+    lines.append("5\t925\t136\t20\t14\t01")
+    parsed = parse_assoc_chart_file("\n".join(lines).encode(), "chart.jpeg", browser_ocr=True)
+    assert parsed.chart == {
+        "3660": {"distanceKm": 283.928, "unAssocMins": 217, "assocPaymentMins": 0,
+                 "assocCalcMins": 697, "buildUpMins": 238},
+        "3662": {"distanceKm": 312.231, "unAssocMins": 0, "assocPaymentMins": 0,
+                 "assocCalcMins": 540, "buildUpMins": 1},
+    }
+    assert any("Diagram 3661" in warning for warning in parsed.warnings)
+
+
 def test_extracted_text_does_not_turn_negative_build_up_into_positive():
     chart, _ = _parse_chart_text("3662 .S..... 9:01 312.231 - - 9:00 9:00 -0:01")
     assert chart["3662"]["buildUpMins"] <= 0

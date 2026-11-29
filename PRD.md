@@ -1,7 +1,7 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.60
+**Version:** 3.61
 **Date:** June 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
@@ -517,7 +517,7 @@ v3.10 introduced the mechanism (initially clearing `LS_WD` + `LS_WE` only after 
 - **⬇ Download CSV template** button — includes a `distance_km` column.
 - **↩ Reset to built-in defaults** button — shown when custom chart is loaded.
 - Uploaded chart persists across page refreshes via localStorage. Users with a custom chart must click Reset to pick up new built-in defaults after a code update.
-- JPEG, PNG, WebP and BMP uploads use browser OCR and send the extracted text to the admin upload endpoint for chart parsing and publication. They do not require Tesseract on the server.
+- JPEG, PNG, WebP and BMP uploads use browser OCR and send word positions to the admin upload endpoint. The server reconstructs rows by position and checks that payment columns and build-up agree before saving. They do not require Tesseract on the server.
 
 **How the chart data flows into the calculation:**
 1. Daily Entry requires actual kilometres for worked diagram entries with positive Build Up mins. `POST /api/calculate` includes the actual kilometres, chart distance, Assoc Calc mins, and Build Up mins for the selected diagram.
@@ -1231,6 +1231,7 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 3.61 | November 2026 | **Reconstruct photographed chart rows from OCR positions.** Keep distance and payment values aligned even when table borders split OCR text lines. |
 | 3.60 | November 2026 | **Restore browser OCR for chart photos.** The server parses and publishes the extracted rows, retaining distance and build-up fields without requiring a server OCR executable for browser-supported images. |
 | 3.59 | November 2026 | **Assoc/un-assoc eligibility uses chart distance and actual shift minutes.** Positive Build Up mins qualifies the diagram for comparison; only the gap below Assoc Calc mins is paid at base rate, and only if driver-entered kilometres meet the chart distance. **Public-holiday WOBOD:** each holiday segment earns 250% primary plus 50% loading, even when it falls after midnight on a weekday. |
 | 1.0 | March 2026 | Initial single-file calculator, all 32 roster lines, basic EA rules |

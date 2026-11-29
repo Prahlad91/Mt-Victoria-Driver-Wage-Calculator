@@ -8,6 +8,7 @@ import csv
 import io
 import json as json_mod
 import re
+from statistics import median
 from datetime import datetime, timedelta
 from zipfile import ZipFile, BadZipFile
 
@@ -1701,6 +1702,78 @@ def _parse_csv_text(text: str) -> tuple[dict, list[str]]:
     return chart, warnings
 
 
+def _parse_chart_tsv(text: str) -> tuple[dict, list[str]]:
+    """Rebuild the depot's nine-column grid from sparse OCR word positions."""
+    words = []
+    for row in csv.DictReader(io.StringIO(text), delimiter='\t'):
+        if row.get('level') != '5' or not row.get('text'):
+            continue
+        x, y, w, h = (int(row[key]) for key in ('left', 'top', 'width', 'height'))
+        words.append((x + w / 2, y + h / 2, h, row['text'].strip()))
+
+    diagrams = [word for word in words if re.fullmatch(r'3\d{3}', word[3])
+                and int(word[3]) in _DIAG_RANGE]
+    distances = [word for word in words if re.fullmatch(r'\d{1,3}\.\d{1,3}', word[3])]
+    chart: dict = {}
+    warnings: list[str] = []
+    if not diagrams:
+        return chart, ['No diagram numbers found in the chart photo.']
+    if not distances:
+        return chart, ['No distances found in the chart photo.']
+
+    # Distance is the fourth column. Its horizontal separation from the
+    # diagram column gives us the local column pitch and the photo's row tilt.
+    pitch = (median(w[0] for w in distances) - median(w[0] for w in diagrams)) / 3
+    if pitch <= 0:
+        return chart, ['Could not identify the diagram and distance columns in the chart photo.']
+    pairs = []
+    for dx, dy, dh, diag in diagrams:
+        candidates = [w for w in distances if abs(w[0] - dx - 3 * pitch) < pitch / 2
+                      and abs(w[1] - dy) < dh]
+        if len(candidates) != 1:
+            warnings.append(f'Diagram {diag}: could not isolate chart distance; row skipped.')
+            continue
+        pairs.append(((dx, dy, dh, diag), candidates[0]))
+    if not pairs:
+        return chart, warnings
+    for (dx, dy, dh, diag), (kx, ky, _, distance) in pairs:
+        local_pitch = (kx - dx) / 3
+        tilt = (ky - dy) / (kx - dx)
+        cells: dict[int, list[str]] = {}
+        build_fragments = []
+        for x, y, _, word in words:
+            col = round((x - dx) / local_pitch)
+            if col not in (2, 4, 5, 6, 7, 8):
+                continue
+            if abs(x - dx - col * local_pitch) > local_pitch * 0.4 or abs(y - dy - tilt * (x - dx)) > dh * 0.75:
+                continue
+            if re.fullmatch(r'\+?\d{1,2}:\d{2}', word):
+                cells.setdefault(col, []).append(word)
+            elif col == 8:
+                build_fragments.append((x, word))
+        if 8 not in cells:
+            starts = [(x, word) for x, word in build_fragments if re.fullmatch(r'\+\d{1,2}[:;]', word)]
+            if len(starts) == 1:
+                start_x, prefix = starts[0]
+                endings = [word for x, word in build_fragments if x > start_x and re.fullmatch(r'\d{2}', word)]
+                if len(endings) == 1:
+                    cells[8] = [prefix.replace(';', ':') + endings[0]]
+        if any(len(values) != 1 for values in cells.values()) or not {2, 6, 7} <= cells.keys():
+            warnings.append(f'Diagram {diag}: could not isolate time columns; row skipped.')
+            continue
+        shift, un, assoc, mileage, calc, build = (
+            _mins(cells.get(col, ['-'])[0]) for col in (2, 4, 5, 6, 7, 8)
+        )
+        if not shift or not calc or abs(un + assoc + mileage - calc) > 1 or build != max(0, calc - shift):
+            warnings.append(f'Diagram {diag}: time columns do not reconcile; row skipped.')
+            continue
+        chart[diag] = {
+            'distanceKm': float(distance), 'unAssocMins': un, 'assocPaymentMins': assoc,
+            'assocCalcMins': calc, 'buildUpMins': build,
+        }
+    return chart, warnings
+
+
 def parse_assoc_chart_file(file_bytes: bytes, filename: str, *, browser_ocr: bool = False) -> 'ParseAssocChartResponse':
     """Parse an Assoc/Un-assoc Payments Chart from a CSV, PDF, PNG, JPG, etc.
 
@@ -1718,7 +1791,8 @@ def parse_assoc_chart_file(file_bytes: bytes, filename: str, *, browser_ocr: boo
     chart: dict = {}
 
     if browser_ocr:
-        chart, warnings = _parse_chart_text(file_bytes.decode('utf-8'))
+        text = file_bytes.decode('utf-8')
+        chart, warnings = _parse_chart_tsv(text) if text.startswith('level\t') else _parse_chart_text(text)
 
     elif ext in ('csv', 'txt'):
         text = file_bytes.decode('utf-8', errors='replace')

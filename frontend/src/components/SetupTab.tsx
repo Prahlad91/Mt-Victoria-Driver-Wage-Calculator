@@ -495,10 +495,11 @@ function AssocChartCard() {
         const { createWorker, PSM } = await import('tesseract.js')
         const worker = await createWorker('eng')
         try {
-          await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK })
-          const { data: { text } } = await worker.recognize(file, { rotateAuto: true })
-          if (!text.trim()) throw new Error('No chart text found. Try a clearer image, Excel, or CSV.')
-          form.append('file', new Blob([text], { type: 'text/plain' }), file.name)
+          await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT })
+          const { data: { tsv } } = await worker.recognize(file, { rotateAuto: true }, { tsv: true })
+          if (!tsv?.trim()) throw new Error('No chart text found. Try a clearer image, Excel, or CSV.')
+          const header = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+          form.append('file', new Blob([header, tsv], { type: 'text/tab-separated-values' }), file.name)
           form.append('browser_ocr', 'true')
         } finally {
           await worker.terminate()
