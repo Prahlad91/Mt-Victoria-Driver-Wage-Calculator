@@ -241,20 +241,36 @@ class TestPublicHoliday:
 # ─── KM credit pay (Cl. 146.4) ──────────────────────────────────────────── PRD §5.5
 
 class TestKmCreditPay:
-    def test_290km_credits_9hrs_on_7hr_shift(self, cfg, codes):
-        """7 hr shift (sched + actual) + 290 km → 9 hrs credited → 2 hrs build-up at ordinary rate.
-        v3.12: formula uses r_hrs (sched shift length), not actual hours.
-        make_day has r_hrs=8.0 default, so we pass r_hrs=7.0 to match the 7-hr actual."""
-        day = make_day(a_start="06:00", a_end="13:00", km=290.0, dow=1,
-                       claim_liftup_layback=False, r_hrs=7.0)
+    @pytest.mark.parametrize("actual_km, distance, build_mins, finish, expected", [
+        (312.231, 312.231, 1, "14:00", 0.5),
+        (312.230, 312.231, 1, "14:00", 0),
+        (None, 312.231, 1, "14:00", 0),
+        (312.231, None, 1, "14:00", 0),
+        (312.231, 312.231, 0, "14:00", 0),
+        (312.231, 312.231, 1, "14:30", 0),
+        (312.231, 312.231, 1, "14:31", 0),
+    ])
+    def test_chart_build_up(self, cfg, codes, actual_km, distance, build_mins, finish, expected):
+        day = make_day(a_start="06:00", a_end=finish, km=400, dow=0,
+                       claim_liftup_layback=False, r_hrs=9).model_copy(update={
+            "diag_num": "3158", "actual_km": actual_km, "assoc_distance_km": distance,
+            "assoc_build_up_mins": build_mins, "assoc_calc_mins": 510,
+        })
         result = compute_day(day, cfg, codes)
-        km_bonus = amount_by_keyword(result, "Assoc Wrk Time")
-        assert km_bonus == r2(2.0 * B)
+        assert amount_by_keyword(result, "Assoc Wrk Time") == r2(expected * B)
 
     def test_below_161km_no_credit(self, cfg, codes):
         day = make_day(a_start="06:00", a_end="14:00", km=150.0, dow=1)
         result = compute_day(day, cfg, codes)
         assert amount_by_keyword(result, "Assoc Wrk Time") == 0.0
+
+    def test_wobod_build_up_uses_actual_overnight_duration(self):
+        day = make_day(a_start="15:32", a_end="00:43", cm=True, wobod=True, r_hrs=8).model_copy(update={
+            "diag_num": "3662", "actual_km": 312.231, "assoc_distance_km": 312.231,
+            "assoc_build_up_mins": 1, "assoc_calc_mins": 550,
+        })
+        result = compute_fortnight(_make_fn_request([day]))
+        assert not any(c.code == "1454" for c in result.days[0].components)
 
 
 # ─── WOBOD (Cl. 140.4 + Cl. 140.7) ─────────────────────────────────────── PRD §5.6
@@ -292,6 +308,23 @@ class TestWobod:
         assert loading is not None, "Code 1059 (50% loading) not found"
         assert primary.amount == r2(8 * B * 2.5)
         assert loading.amount == r2(8 * B * 0.5)
+
+    def test_wobod_sunday_into_monday_public_holiday(self):
+        sunday = make_day(a_start="15:32", a_end="00:43", wobod=True, cm=True, dow=0)
+        sunday.date = "2025-08-10"
+        monday = make_day(diag="PHNW", a_start="", a_end="", ph=False)
+        tuesday = make_day(wobod=True, dow=2)
+        wednesday = make_day(wobod=True, dow=3)
+        request = _make_fn_request([sunday, monday, tuesday, wednesday])
+        request.public_holidays = ["2025-08-11"]
+        result = compute_fortnight(request)
+        rows = [c for c in result.days[0].components if "post-midnight" in c.name]
+        assert [(c.code, c.hrs, c.amount) for c in rows] == [
+            ("1110", "0.72 hrs", r2(0.72 * B * 2.5)),
+            ("1059", "0.72 hrs", r2(0.72 * B * 0.5)),
+        ]
+        assert any(c.code == "1100" for c in result.days[2].components)
+        assert any(c.code == "1100" for c in result.days[3].components)
 
     def test_weekday_wobod_counter_3rd_uses_200pct(self):
         """3rd weekday WOBOD upgrades to 200% primary (Cl. 140.4(b), code 1110)."""

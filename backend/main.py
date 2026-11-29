@@ -606,6 +606,8 @@ async def admin_upload_chart(
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Chart parse failed: {e}")
+    if not parsed.chart:
+        raise HTTPException(status_code=422, detail=" ".join(parsed.warnings) or "No chart rows found.")
     saved_id = await save_artifact(
         kind="assoc_chart",
         payload=parsed.model_dump(),

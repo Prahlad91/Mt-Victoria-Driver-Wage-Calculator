@@ -1,7 +1,7 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.57
+**Version:** 3.59
 **Date:** June 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
@@ -170,7 +170,8 @@ The v3.19 fix changes the OT tier-1 boundary from 2.0 → **3.0** hours in both 
 WOBOD applies when a driver works on a day that was rostered as OFF or ADO.
 
 **Primary rate (Cl. 140.4) by day type:**
-- Weekday (Mon–Fri): 150% for the 1st and 2nd weekday WOBOD shifts in the fortnight (code 1100); 200% for the 3rd and subsequent weekday WOBOD shifts (code 1110). The counter is fortnight-scoped; Sat/Sun WOBOD shifts do NOT increment it.
+- Non-holiday weekday (Mon–Fri): 150% for the 1st and 2nd weekday WOBOD shifts in the fortnight (code 1100); 200% for the 3rd and subsequent weekday WOBOD shifts (code 1110). Saturday, Sunday, and public holiday segments do not increment the counter.
+- Public holiday: 250% primary (code 1110), including the portion of a WOBOD shift that crosses into a public holiday.
 - Saturday: 200% (code 1110)
 - Sunday: 250% (code 1110)
 
@@ -276,21 +277,16 @@ The depot issues a physical "Associated & Un-associated Payments Chart" listing,
 - **Un-assoc mins** — Time for duties not directly associated with train operations (road review, pilot preparation, etc.), per Cl. 146.4(d). Paid additionally for ≥161 km shifts.
 - **Assoc Payment mins** — Associated payment time credited to the driver.
 - **Assoc Calc mins** — Pre-computed total: `Un-assoc + Assoc Payment + Dist Pay` (in minutes). Dist Pay = distance credit from the KM table (§10); pre-computed by the depot and baked into the chart.
-- **Build Up mins** — `max(0, Assoc Calc − Shift Length)` in minutes, pre-computed by the depot. When non-zero, this is the additional credited hours (code 1454, "Assoc Wrk Time (Mileage)") owed to the driver.
+- **Build Up mins** — the depot's eligibility indicator; only rows with a strictly positive value qualify.
+- **Distance (km)** — the minimum actual distance required for that diagram.
 
 **Calculation rule — code 1454 build-up:**
 
 ```
-build_up = max(0, Un-assoc + Assoc Payment + Distance Payment − Effective Shift Length)
+payable_minutes = Assoc Calc mins − calculated shift minutes
 ```
 
-Where **Effective Shift Length** = `max(r_hrs, effective_liftup_window_hrs)`.
-
-The critical correction introduced in v3.12: when **lift-up/layback is claimed** and the effective window (from §5.7) already exceeds `r_hrs`, that extended window is used as the shift length. The build-up must not be paid on top of lift-up extra time already in the driver's pay — the driver is already receiving that time.
-
-*Example:* Diagram 3155, scheduled 02:27–10:32 (8h05m), lift-up to 01:06–10:32 (effective window 9h26m). Assoc Calc = 8h30m. Effective shift = 9h26m > 8h30m → `max(0, 8.5 − 9.43) = 0`. No 1454 line. Without this correction the static Build Up of +25 min would be applied incorrectly, overpaying by $20.92.
-
-**When the physical chart's Build Up column is non-zero AND lift-up has NOT extended the window:** the pre-computed chart value is used directly (bypassing the formula). This ensures cent-perfect matching with the payroll system's own pre-computed amounts.
+Use the full shift window used for pay, including claimed lift-up/layback and any time after midnight. On WOBOD use the actual shift window. Pay only a positive difference and only if the driver explicitly entered actual kilometres and that distance meets or exceeds the chart distance. Equal or longer shifts earn nothing. A missing chart distance or Assoc Calc value means no 1454 is paid; re-upload a complete chart. Schedule mileage is not actual mileage.
 
 **Diagrams with non-zero Build Up on the Oct-2025 depot chart:**
 
@@ -303,7 +299,7 @@ The critical correction introduced in v3.12: when **lift-up/layback is claimed**
 | 3657 | +30 min | 8:30 | 8:00 | Un-assoc 0:30 + dist 8:00; shift shorter |
 | 3660 | +30 min | 8:30 | 8:00 | Un-assoc 0:30 + dist 8:00; shift shorter |
 
-**Saturday/Sunday rate:** The 1454 build-up is paid at `base_rate × 1.5` (Saturday) or `base_rate × 2.0` (Sunday), matching the ordinary-time multiplier for that day type.
+**Rate:** Convert the payable minutes to hours, round to two decimals, and pay at the normal base rate on all day types.
 
 ---
 
@@ -516,14 +512,14 @@ v3.10 introduced the mechanism (initially clearing `LS_WD` + `LS_WE` only after 
 
 **UI:**
 - Table shows all 32 diagrams grouped by Weekday (3151–3168) and Weekend (3651–3664) sections.
-- 7 columns: Diagram | Un-assoc mins | Un-assoc hrs | Assoc payment mins | Assoc payment hrs | Assoc Calc mins | Build Up mins.
+- 8 columns: Diagram | Distance (km) | Un-assoc mins | Un-assoc hrs | Assoc payment mins | Assoc payment hrs | Assoc Calc mins | Build Up mins.
 - Rows with non-zero values highlighted blue; Build Up > 0 highlighted green (bold).
-- **⬇ Download CSV template** button — pre-filled with current built-in defaults, 5 columns.
+- **⬇ Download CSV template** button — includes a `distance_km` column.
 - **↩ Reset to built-in defaults** button — shown when custom chart is loaded.
 - Uploaded chart persists across page refreshes via localStorage. Users with a custom chart must click Reset to pick up new built-in defaults after a code update.
 
 **How the chart data flows into the calculation:**
-1. On `POST /api/calculate`, `FortnightContext.tsx` enriches each `DayState` with three extra fields: `unAssocHrs`, `assocPaymentHrs`, `assocBuildUpHrs` — derived from the chart entry for that day's `diagNum`.
+1. Daily Entry requires actual kilometres for worked diagram entries with positive Build Up mins. `POST /api/calculate` includes the actual kilometres, chart distance, Assoc Calc mins, and Build Up mins for the selected diagram.
 2. The backend `calculator.py` uses these to compute the 1454 build-up per §5.10.
 3. The client-side preview (`calcPreview.ts`) mirrors the same logic for immediate feedback.
 
@@ -696,6 +692,8 @@ This toggle exists to support edge cases such as: driver doesn't want to claim l
 ### FR-10: Cross-midnight shifts
 - Auto-detected from schedule data (cm flag) or manual override
 - Next-day rules applied to post-midnight hours
+- WOBOD segments on a public holiday use 250% primary (1110) plus 50% loading (1059), including weekday holidays after midnight. Holiday segments do not increment the ordinary weekday WOBOD counter. This does not change scheduled (non-WOBOD) public-holiday overtime.
+- For either segment that falls on a public holiday, scheduled overtime is paid at a flat 200% of base (code 1027). Public-holiday loading (code 1063) applies only to actual ordinary hours, not overtime. The live preview and server calculation use the same rule.
 
 ---
 
@@ -1232,6 +1230,7 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 3.59 | November 2026 | **Assoc/un-assoc eligibility uses chart distance and actual shift minutes.** Positive Build Up mins qualifies the diagram for comparison; only the gap below Assoc Calc mins is paid at base rate, and only if driver-entered kilometres meet the chart distance. **Public-holiday WOBOD:** each holiday segment earns 250% primary plus 50% loading, even when it falls after midnight on a weekday. |
 | 1.0 | March 2026 | Initial single-file calculator, all 32 roster lines, basic EA rules |
 | 1.1 | March 2026 | Lift-up/layback/buildup, ADO pay, manual diagram entry, reset toggle |
 | 2.0 | April 2026 | Full PRD written; redesigned UI; leave categories; payslip audit |
@@ -1248,7 +1247,8 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 | 3.10 | April 2026 | (1) **NEW per-day toggle** — `Claim lift-up/layback?` (default Yes) per FR-02-F. When Yes, pay calc uses the **effective window** (`min(scheduled_start, actual_start)` to `max(scheduled_end, actual_end)`); when No, uses actual times only with no lift-up/layback. See §5.7 worked examples. (2) **Scheduled times now editable** — the Scheduled start and Scheduled end inputs are no longer read-only; user can override (FR-02-B updated). KM field continues to be editable (FR-02-D). (3) **§5.7 rewritten** to use the effective-window model. This fixes a long-standing **double-counting bug** in v3.6–v3.9 where lift-up/layback gap components were added on top of `actual_hrs` that already included those minutes — e.g. a 9-hr actual against an 8-hr scheduled was over-paid as 10.25 base-rate units instead of the correct 9.5. (4) **Stale schedule cache invalidation** (§6.10) — frontend stores a `mvwc_cache_version` key; v3.10 clears `mvwc_weekday_schedule` and `mvwc_weekend_schedule` from localStorage on first load to force users to re-upload schedules with the v3.8 column-aware parser, resolving the user-visible bug where Daily Entry was displaying master-roster times because the cached schedule was missing diagrams. (5) Lift-up/layback are now emitted as **informational flags only** (no separate pay components), since they're already part of the effective-window total. (6) Shift penalty class continues to be determined by **actual sign-on time** regardless of the toggle, because the penalty depends on when the driver physically signs on. |
 | 3.11 | April 2026 | **Six backend accuracy fixes, all verified against the canonical Line 8 payslip (2026-03-22, $7,336.55 to the cent).** (1) **WOBOD rule corrected** (§5.6) — replaced the hallucinated "Cl. 136 double-time min 4 hrs" rule with the correct Cl. 140.4 primary rate (150%/200%/250% by day type, weekday OT-shift counter) + Cl. 140.7 50% Train Crew loading. No 4-hour minimum. Weekday counter is fortnight-scoped; Sat/Sun WOBOD do not increment it. (2) **Afternoon penalty fix** (§5.4) — trigger condition tightened to `10:00 ≤ sign-on < 18:00`, which guarantees ordinary time ends after 18:00. Previously used `actual_sign_off > 18:00` which over-triggered on late-finishing day shifts. (3) **Hours rounding fix** (NFR-05) — `amount = round(hours, 2) × rate` (round hours first, then multiply). Previously rounded the product, which diverged from the payroll system by up to 3 cents per line. (4) **Pooled 1001 line uses sum-of-rounded-per-day** (NFR-05) — e.g. 8 × round($398.547, 2) = $3,188.40, not 64h × $49.81842 = $3,188.38. (5) **Auto-suppress shift-swap** (§5.7) — if the scheduled/actual overlap is < 50% of the shorter shift, `claim_liftup_layback` is forced to `False` with a warning flag. Prevents the effective-window from spanning two non-overlapping shifts (e.g. Mar 28: sched 04:43–12:58, actual 12:00–20:00, 12% overlap → auto-suppressed). (6) **Short-fortnight tracking via `wasAdo`** (§5.8) — `wasAdo: boolean` added to `DayState`; preserved across all override mutations. `is_short_fortnight` sent explicitly in the `/api/calculate` request body; backend uses it as source of truth so converting a rostered ADO to WOBOD does not flip the fortnight type. (7) **Pydantic camelCase bug fixed** — `CamelModel` base with `alias_generator=to_camel` + `populate_by_name=True` added to all backend input models; previously every camelCase field from the frontend was silently dropped and all calculations returned $0. |
 | 3.12 | May 2026 | **Assoc / Un-assoc Payments Chart integration (§5.10, §6.11).** (1) **New depot chart data model** — `AssocChartEntry` stores `unAssocMins`, `assocPaymentMins`, `assocCalcMins` (pre-computed total), and `buildUpMins` (pre-computed build-up from physical chart's "Build Up" column) per diagram. Built-in defaults for all 32 Mt Victoria diagrams baked in from the Oct 2025 depot chart. (2) **Six diagrams have non-zero build-up from the physical chart:** 3155 (+25 min), 3160 (+51 min), 3161 (+70 min), 3168 (+27 min), 3657 (+30 min), 3660 (+30 min). When the chart's Build Up column is non-zero, that value is sent to the backend as `assocBuildUpHrs` and used directly (bypasses formula) for cent-perfect payroll matching. (3) **Lift-up interaction fix** — when lift-up/layback is claimed AND the effective window exceeds `r_hrs`, the effective window is used as the shift length for the 1454 formula. This prevents double-paying build-up on top of lift-up extra time (e.g. diagram 3155 with lift-up: effective window 9h26m > assoc calc 8h30m → build-up = 0; without this fix the app over-paid by $20.92). (4) **Setup tab chart card** — shows all 32 diagrams in a 7-column table (Diagram, Un-assoc mins/hrs, Assoc payment mins/hrs, Assoc Calc mins, Build Up mins); Build Up values highlighted green. CSV upload/download with 5-column format; PDF and image (Tesseract.js client-side OCR) also accepted. (5) **Backend Render deployment** switched to Docker (`env: docker`, `Dockerfile` with `apt-get install tesseract-ocr`) for reliable server-side image OCR. Client-side Tesseract.js also added as fallback for image uploads when backend OCR is unavailable. (6) **CSV template** updated to 5 columns including `assoc_calc_mins` and `build_up_mins`. |
-| 3.57 | July 2026 | **PH worked OT corrected to flat 200%, no loading stack (v3.57).** Verified against a real payslip (25–26 Dec 2025). OT hours on a worked PH day (code 1027 "Sched OT 200%") are paid at a flat **2.0× base rate** — Cl. 78.3 tiered OT (150%/200% split at 3h) does NOT apply, and PH loading is NOT stacked on OT hours. PH loading (code 1063 "PH Loading @ 50%") applies only to the first 8h ordinary hours. Component output order reordered to match payslip ascending-code sequence: **1010** (PH Paid / accrued day) → **1011** (PH Worked) → **1027** (Sched OT, if >8h) → **1063** (PH Loading). Also corrected the label from "PH Loading +50%" to "PH Loading @ 50%" to match payslip description text. Applied to non-split `is_ph`, cm-split pre-midnight, and cm-split post-midnight PH branches. Mirrored in `calcPreview.ts`. |
+| 3.58 | November 2026 | **Cross-midnight public-holiday preview matches final pay.** For either holiday segment, show PH Worked (1011), scheduled OT at flat 200% (1027), and ordinary-hours-only PH loading (1063), matching the server calculation. |
+| 3.57 | July 2026 | **PH worked OT corrected to flat 200%, no loading stack (v3.57).** Verified against a real payslip (25–26 Dec 2025). OT hours on a worked PH day (code 1027 "Sched OT 200%") are paid at a flat **2.0× base rate** — Cl. 78.3 tiered OT (150%/200% split at 3h) does NOT apply, and PH loading is NOT stacked on OT hours. PH loading (code 1063 "PH Loading @ 50%") applies only to the first 8h ordinary hours. Component output order reordered to match payslip ascending-code sequence: **1010** (PH Paid / accrued day) → **1011** (PH Worked) → **1027** (Sched OT, if >8h) → **1063** (PH Loading). Also corrected the label from "PH Loading +50%" to "PH Loading @ 50%" to match payslip description text. Applied to all three PH branches in the server calculation and to the non-split PH branch in the live preview. |
 | 3.56 | July 2026 | **PH worked breakdown split into 4 separate payslip rows (v3.56).** When a scheduled day falls on a Public Holiday and is actually worked (`is_ph = true`), the calculation now outputs four distinct line items instead of a single combined row: **(1) Public Holiday Worked (code 1011)** — base hours at ordinary rate; **(2) PH Loading @ 50%/150% (code 1063)** — loading component on base hours (50% weekday, 150% weekend, per Cl. 31.5(a)); **(3) Public Holiday Paid — accrued day (code 1010)** — 8h × base rate, the lieu day earned under Cl. 31.5(b); **(4) Sched OT (code 1027)** — overtime hours with PH loading stacked (if shift >8h). New `PayrollCodes` fields `ph_worked` (default `'1011'`) and `ph_loading` (default `'1063'`) added to the model; configurable in the Rates tab. The cm-split pre-midnight and post-midnight PH branches are also updated to use codes 1011/1063/1027 (no accrued-day row for fractional cross-midnight PH hours). Mirrored in `calcPreview.ts` live preview. |
 | 3.55 | June 2026 | **PH loading stacks with OT rate for all PH shifts (v3.55).** Cl. 31.5(a) PH loading is payable on the **entire worked shift**, including hours beyond the ordinary 8h. For hours beyond 8h (OT), both the Cl. 78.3 OT premium **and** the Cl. 31.5(a) PH loading apply simultaneously (stacked). This corrects two cases: (1) **Non-split `is_ph` worked shifts** — previously, all hours (including OT) were paid at a flat `base + PH-loading` rate with no OT premium. Now: ordinary 8h at `base + PH-loading`; OT hours at `(OT-rate + PH-loading) × base`, e.g. weekday PH OT tier-1 = (1.5 + 0.5) = 2.0× base. (2) **PHW/PHWA** — v3.52 applied 150% loading only to the first 8h ordinary hours and paid OT at plain Cl. 78.3 rates. Now OT on PHW/PHWA also stacks with the 150% loading: OT tier-1 = (1.5 + 1.5) = 3.0× base; OT tier-2 = (2.0 + 1.5) = 3.5× base. The behaviour is now fully consistent with the v3.53 cm_split path (which already correctly stacked PH loading on OT for post-midnight PH hours). |
 | 3.54 | June 2026 | **Live preview now reflects cross-midnight split (v3.54).** `FortnightContext.tsx` was calling `previewDay(d, config, codes, unassocAmt, assocChart)` without passing `nextPh` or `nextDow`, so `cmSplit` evaluated to `false` for every day and the entire effective window was assessed at sign-on-day rates. Fixed by changing `days.map(d => ...)` to `days.map((d, i) => ...)` and passing `days[i+1]?.ph ?? false` and `days[i+1]?.dow ?? null`. The live preview now correctly splits a cross-midnight shift at 00:00 and shows next-day (including PH) rates for the post-midnight portion, matching the backend behaviour introduced in v3.53. Note: shift penalties (Cl. 134.1 night/early/afternoon) are **not payable on Saturday or Sunday per Cl. 134.3(a)** — this is correct existing behaviour, not a bug. |

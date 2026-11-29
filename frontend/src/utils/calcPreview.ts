@@ -16,6 +16,7 @@
 import type { DayState, RateConfig, PayrollCodes, PayComponent, DayResult, AssocChart } from '../types';
 import { getKmCredit, roundHrsEA } from './eaRules';
 import { toMins, toHrs } from './dateUtils';
+import { hasActualKm, requiresActualKm } from './assocPayment';
 
 export const DEFAULT_CONFIG: RateConfig = {
   base_rate: 49.81842,
@@ -142,8 +143,35 @@ export function previewDay(
     if (win.laybackHrs > 0) flags.push(`Layback: ${win.laybackHrs.toFixed(2)} hrs after scheduled (Cl. 131).`);
   }
 
-  const km = day.km;
+  const km = day.actualKm ?? day.km;
   const kmCredited = km > 0 ? getKmCredit(km) : null;
+
+  const addAssocBuildUp = (): number => {
+    const entry = assocChart[day.diagNum || ''];
+    if (!requiresActualKm(day, entry)) return 0;
+    const chartMins = entry?.assocCalcMins ?? 0;
+    const distance = entry?.distanceKm;
+    if (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 0 || !Number.isInteger(chartMins) || chartMins <= 0) {
+      flags.push('Assoc/un-assoc: chart distance or Assoc Calc minutes missing; re-upload the chart.');
+      return 0;
+    }
+    if (!hasActualKm(day)) {
+      flags.push('Assoc/un-assoc: enter actual kilometres.');
+      return 0;
+    }
+    const shiftMins = win.effE - win.effS;
+    const extraMins = chartMins - shiftMins;
+    if (day.actualKm < distance || shiftMins <= 0 || extraMins <= 0) return 0;
+
+    const hours = r2Hrs(extraMins / 60);
+    components.push({
+      name: 'Assoc Wrk Time (Mileage)', ea: 'Cl. 157.1(b) / Cl. 146.4', code: codes.km || '1454',
+      hrs: `${hours.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`,
+      amount: r2(hours * B), cls: 'km-row', date: day.date,
+    });
+    flags.push(`Assoc/un-assoc: ${chartMins} chart min − ${shiftMins} shift min = ${extraMins} payable min (actual distance meets chart minimum).`);
+    return hours;
+  };
 
   // ─── WOBOD (Cl. 140.4 + 140.7) ──────────────────────────────────
   if (day.wobod) {
@@ -151,21 +179,21 @@ export function previewDay(
     const addlRate = B * 0.5;
     // Cross-midnight: split at midnight, apply next-day DOW rate to post-midnight portion
     const wobodCm = day.cm && win.aE > 1440;
-    const segments: Array<[number, number, string]> = wobodCm
+    const segments: Array<[number, number, boolean, string]> = wobodCm
       ? [
-          [r2Hrs((1440 - win.aS) / 60), day.dow,              ''],
-          [r2Hrs((win.aE - 1440) / 60), (day.dow + 1) % 7,   ' (post-midnight)'],
+          [r2Hrs((1440 - win.aS) / 60), day.dow, isPH, ''],
+          [r2Hrs((win.aE - 1440) / 60), nextDow ?? (day.dow + 1) % 7, nextPh, ' (post-midnight)'],
         ]
-      : [[actualHrs, day.dow, '']];
+      : [[actualHrs, day.dow, isPH, '']];
 
-    let primaryPct = 0;
-    for (const [segHrs, segDow, suffix] of segments) {
+    const primaryPcts = new Set<number>();
+    for (const [segHrs, segDow, segPh, suffix] of segments) {
       if (segHrs <= 0) continue;
       let pct: number, clause: string, code: string, name: string;
-      if (segDow === 0)      { pct = 250; clause = 'Cl. 140.4(d)'; code = '1110'; name = 'Overtime @ 250%'; }
+      if (segPh || segDow === 0) { pct = 250; clause = 'Cl. 140.4(d)'; code = '1110'; name = segPh ? 'Overtime @ 250% (public holiday)' : 'Overtime @ 250%'; }
       else if (segDow === 6) { pct = 200; clause = 'Cl. 140.4(c)'; code = '1110'; name = 'Overtime @ 200%'; }
       else                   { pct = 150; clause = 'Cl. 140.4(a)'; code = '1100'; name = 'Overtime @ 150%* (preview, fortnight counter applies)'; }
-      if (primaryPct === 0) primaryPct = pct;
+      primaryPcts.add(pct);
       const rate = B * pct / 100;
       components.push({ name: name + suffix, ea: clause, code,
         hrs: `${segHrs.toFixed(2)} hrs`, rate: `$${rate.toFixed(5)}/hr`,
@@ -174,37 +202,14 @@ export function previewDay(
         hrs: `${segHrs.toFixed(2)} hrs`, rate: `$${addlRate.toFixed(5)}/hr`,
         amount: r2(segHrs * addlRate), cls: '', date: day.date });
     }
-    // 1454 build-up applies to WOBOD days too — Cl. 157.1(b) / Cl. 146.4
-    const wChartEntry  = assocChart[day.diagNum || ''];
-    const wUnAssocHrs  = wChartEntry ? wChartEntry.unAssocMins   / 60 : 0;
-    const wAssocPayHrs = wChartEntry ? wChartEntry.assocPaymentMins / 60 : 0;
-    const wDistPay     = kmCredited ?? 0;
-    const wTotalCredit = wUnAssocHrs + wAssocPayHrs + wDistPay;
-    const wSchedHrs    = (day.rHrs && day.rHrs > 0) ? day.rHrs : wh;
-    const wBuildUp     = (wChartEntry?.buildUpMins && wChartEntry.buildUpMins > 0)
-      ? r2Hrs(wChartEntry.buildUpMins / 60)
-      : r2Hrs(Math.max(0, wTotalCredit - wSchedHrs));
-    if (wBuildUp > 0) {
-      components.push({
-        name: `Assoc Wrk Time (Mileage) — ${km.toFixed(0)} km: `
-            + `un-assoc ${wUnAssocHrs.toFixed(2)}h + assoc ${wAssocPayHrs.toFixed(2)}h`
-            + ` + dist ${wDistPay.toFixed(2)}h = ${wTotalCredit.toFixed(2)}h`,
-        ea: 'Cl. 157.1(b) / Cl. 146.4', code: codes.km || '1454',
-        hrs: `${wBuildUp.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`,
-        amount: r2(wBuildUp * B), cls: 'km-row', date: day.date,
-      });
-      flags.push(
-        `1454: un-assoc ${wUnAssocHrs.toFixed(2)}h + assoc ${wAssocPayHrs.toFixed(2)}h`
-        + ` + dist ${wDistPay.toFixed(2)}h = ${wTotalCredit.toFixed(2)}h`
-        + ` vs sched ${wSchedHrs.toFixed(2)}h → build-up +${wBuildUp.toFixed(2)}h.`
-      );
-    }
+    const wBuildUp = addAssocBuildUp();
     const total = r2(components.reduce((s, c) => s + c.amount, 0));
-    flags.push(`WOBOD: ${primaryPct}% primary (Cl. 140.4) + 50% loading (Cl. 140.7) = ${primaryPct + 50}% combined.`);
+    const rates = [...primaryPcts];
+    flags.push(`WOBOD: ${rates.map(pct => `${pct}%`).join(' / ')} primary (Cl. 140.4) + 50% loading (Cl. 140.7) = ${rates.map(pct => `${pct + 50}%`).join(' / ')} combined.`);
     return {
       date: day.date, diag: day.diag,
       day_type: isPH ? 'ph' : isSun ? 'sunday' : isSat ? 'saturday' : 'weekday',
-      hours: wh, paid_hrs: wh, total_pay: total, components, flags,
+      hours: wh, paid_hrs: r2Hrs(wh + wBuildUp), total_pay: total, components, flags,
     };
   }
 
@@ -236,22 +241,29 @@ export function previewDay(
     const nextIsSat = nextDow === 6;
     const nextIsSun = nextDow === 0;
 
+    const addHolidaySegment = (ordH: number, overtimeH: number, loadH: number, weekend: boolean, suffix = '') => {
+      if (ordH > 0) {
+        components.push({ name: `PH Worked${suffix}`, ea: 'Cl. 31.5', code: codes.ph_worked || '1011',
+          hrs: `${ordH.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`,
+          amount: r2(ordH * B), cls: '', date: day.date });
+      }
+      if (overtimeH > 0) {
+        components.push({ name: suffix ? 'Sched OT 200% (next day PH)' : 'Sched OT 200%',
+          ea: 'Cl. 31.5', code: codes.sat_ot || '1027',
+          hrs: `${overtimeH.toFixed(2)} hrs`, rate: `$${(B * 2).toFixed(5)}/hr (200%)`,
+          amount: r2(overtimeH * B * 2), cls: '', date: day.date });
+      }
+      if (loadH > 0) {
+        const loading = weekend ? 1.5 : 0.5;
+        components.push({ name: `PH Loading @ ${loading * 100}%${suffix}`, ea: 'Cl. 31.5(a)', code: codes.ph_loading || '1063',
+          hrs: `${loadH.toFixed(2)} hrs`, rate: `$${(B * loading).toFixed(5)}/hr`,
+          amount: r2(loadH * B * loading), cls: '', date: day.date });
+      }
+    };
+
     // ── Pre-midnight (sign-on day rates) ──────────────────────────
     if (isPH) {
-      const phl = isSat || isSun ? 1.5 : 0.5;
-      const phc = isSat || isSun ? (codes.ph_wke || '1010') : (codes.ph_wkd || '5042');
-      if (preOrdH > 0) {
-        components.push({ name: 'Ordinary Hours (PH, base)', ea: 'Sch. 4A', code: codes.base || '1001',
-          hrs: `${preOrdH.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`,
-          amount: r2(preOrdH * B), cls: '', date: day.date, pool_to_ordinary: true });
-      }
-      if (preLoadH > 0) {
-        components.push({ name: `PH loading +${(phl*100).toFixed(0)}%`, ea: 'Cl. 31.5(a)', code: phc,
-          hrs: `${preLoadH.toFixed(2)} hrs`, rate: `$${(B*phl).toFixed(5)}/hr`,
-          amount: r2(preLoadH * B * phl), cls: '', date: day.date });
-      }
-      if (preOt1h > 0) { const r = (cfg.ot1 ?? 1.5) + phl; components.push({ name: 'Sched OT 150% + PH loading (stacked)', ea: 'Cl. 78.3+Cl.31.5(a)', code: codes.ot1 || '1026', hrs: `${preOt1h.toFixed(2)} hrs`, rate: `$${(B*r).toFixed(5)}/hr`, amount: r2(preOt1h * B * r), cls: '', date: day.date }); }
-      if (preOt2h > 0) { const r = (cfg.ot2 ?? 2.0) + phl; components.push({ name: 'Sched OT 200% + PH loading (stacked)', ea: 'Cl. 78.3+Cl.31.5(a)', code: codes.ot2 || '1110', hrs: `${preOt2h.toFixed(2)} hrs`, rate: `$${(B*r).toFixed(5)}/hr`, amount: r2(preOt2h * B * r), cls: '', date: day.date }); }
+      addHolidaySegment(preOrdH, preOtH, preLoadH, isSat || isSun);
     } else if (isSun) {
       if (preOrdH > 0) {
         components.push({ name: 'Ordinary Hours (Sunday, base)', ea: 'Sch. 4A', code: codes.base || '1001', hrs: `${preOrdH.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`, amount: r2(preOrdH * B), cls: '', date: day.date, pool_to_ordinary: true });
@@ -287,16 +299,7 @@ export function previewDay(
 
     // ── Post-midnight (next day rates) ─────────────────────────────
     if (nextPh) {
-      const npl = nextIsSat || nextIsSun ? 1.5 : 0.5;
-      const npc = nextIsSat || nextIsSun ? (codes.ph_wke || '1010') : (codes.ph_wkd || '5042');
-      if (postOrdH > 0) {
-        components.push({ name: 'Ordinary Hours (next-day PH, base)', ea: 'Sch. 4A', code: codes.base || '1001', hrs: `${postOrdH.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`, amount: r2(postOrdH * B), cls: '', date: day.date, pool_to_ordinary: true });
-      }
-      if (postLoadH > 0) {
-        components.push({ name: `PH loading +${(npl*100).toFixed(0)}% (next day)`, ea: 'Cl. 31.5(a)', code: npc, hrs: `${postLoadH.toFixed(2)} hrs`, rate: `$${(B*npl).toFixed(5)}/hr`, amount: r2(postLoadH * B * npl), cls: '', date: day.date });
-      }
-      if (postOt1h > 0) { const r = (cfg.ot1 ?? 1.5) + npl; components.push({ name: 'Sched OT 150% + PH loading (stacked)', ea: 'Cl. 78.3+Cl.31.5(a)', code: codes.ot1 || '1026', hrs: `${postOt1h.toFixed(2)} hrs`, rate: `$${(B*r).toFixed(5)}/hr`, amount: r2(postOt1h * B * r), cls: '', date: day.date }); }
-      if (postOt2h > 0) { const r = (cfg.ot2 ?? 2.0) + npl; components.push({ name: 'Sched OT 200% + PH loading (stacked)', ea: 'Cl. 78.3+Cl.31.5(a)', code: codes.ot2 || '1110', hrs: `${postOt2h.toFixed(2)} hrs`, rate: `$${(B*r).toFixed(5)}/hr`, amount: r2(postOt2h * B * r), cls: '', date: day.date }); }
+      addHolidaySegment(postOrdH, postOtH, postLoadH, nextIsSat || nextIsSun, ' (next day)');
     } else if (nextIsSun) {
       if (postOrdH > 0) {
         components.push({ name: 'Ordinary Hours (next-day Sun, base)', ea: 'Sch. 4A', code: codes.base || '1001', hrs: `${postOrdH.toFixed(2)} hrs`, rate: `$${B.toFixed(5)}/hr`, amount: r2(postOrdH * B), cls: '', date: day.date, pool_to_ordinary: true });
@@ -481,39 +484,7 @@ export function previewDay(
     });
   }
 
-  // 1454 "Assoc Wrk Time (Mileage)" — depot chart formula:
-  //   Build Up = max(0, Un-Assoc + Assoc Payment + Distance Payment − Shift Length)
-  // "Shift Length" = the EFFECTIVE paid window: max(r_hrs, lift-up window).
-  // When lift-up is claimed and extends beyond r_hrs, use the effective window
-  // so the build-up isn't double-counted on top of the lift-up extra time.
-  const chartEntry  = assocChart[day.diagNum || ''];
-  const unAssocHrs  = chartEntry ? chartEntry.unAssocMins   / 60 : 0;
-  const assocPayHrs = chartEntry ? chartEntry.assocPaymentMins / 60 : 0;
-  const distPay     = kmCredited ?? 0;
-  const totalCredit = unAssocHrs + assocPayHrs + distPay;
-  const baseSchedHrs = (day.rHrs && day.rHrs > 0) ? day.rHrs : workedHrs;
-  // Use effective lift-up window when it exceeds scheduled hours
-  const liftupExtends = win.claimActive && workedHrs > baseSchedHrs;
-  const schedHrs    = liftupExtends ? workedHrs : baseSchedHrs;
-  const buildUp1454 = (chartEntry?.buildUpMins && chartEntry.buildUpMins > 0 && !liftupExtends)
-    ? r2Hrs(chartEntry.buildUpMins / 60)
-    : r2Hrs(Math.max(0, totalCredit - schedHrs));
-  if (buildUp1454 > 0) {
-    const bRate = B; // Cl. 157.1(b): assoc/un-assoc build-up always at base rate
-    components.push({
-      name: `Assoc Wrk Time (Mileage) — ${km.toFixed(0)} km: `
-          + `un-assoc ${unAssocHrs.toFixed(2)}h + assoc ${assocPayHrs.toFixed(2)}h`
-          + ` + dist ${distPay.toFixed(2)}h = ${totalCredit.toFixed(2)}h`,
-      ea: 'Cl. 157.1(b) / Cl. 146.4', code: codes.km || '1454',
-      hrs: `${buildUp1454.toFixed(2)} hrs`, rate: `$${bRate.toFixed(5)}/hr`,
-      amount: r2(buildUp1454 * bRate), cls: 'km-row', date: day.date,
-    });
-    flags.push(
-      `1454: un-assoc ${unAssocHrs.toFixed(2)}h + assoc ${assocPayHrs.toFixed(2)}h`
-      + ` + dist ${distPay.toFixed(2)}h = ${totalCredit.toFixed(2)}h`
-      + ` vs sched ${schedHrs.toFixed(2)}h → build-up +${buildUp1454.toFixed(2)}h.`
-    );
-  }
+  const buildUp1454 = addAssocBuildUp();
 
   // PDWP — Picnic Day Worked and Paid: extra 8h ordinary on top of shift pay (Cl. 32.1)
   if (day.leaveCat === 'PDWP' && workedHrs > 0) {

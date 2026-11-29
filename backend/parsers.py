@@ -4,6 +4,7 @@ PRD ref: Section 6 (File Upload Requirements)
 v3.8 deployed (2-column PDF support — see _extract_schedule_text_from_file below).
 """
 from __future__ import annotations
+import csv
 import io
 import json as json_mod
 import re
@@ -1070,8 +1071,8 @@ def _normalise_diag_token(s: str) -> str:
     return s.translate(_DIGIT_CONFUSIONS)
 
 # OCR-or-text tokens that count as a chart "cell" after the distance number.
-# Captures HH:MM (with optional leading +) or dash variants (-, –, —).
-_CELL_RE = re.compile(r'(?P<time>\+?\d{1,2}:\d{2})|(?P<dash>[-–—]+)')
+# Captures HH:MM with an optional sign, or a standalone dash.
+_CELL_RE = re.compile(r'(?P<time>[+−-]?\d{1,2}:\d{2})|(?P<dash>[-–—]+)')
 
 
 def _mins(t: str) -> int:
@@ -1099,9 +1100,18 @@ _XLSX_CHART_COLS: list[tuple[str, "re.Pattern[str]"]] = [
     ('un_assoc',   re.compile(r'un[\s_\-]?assoc',                   re.I)),
     ('build_up',   re.compile(r'build[\s_\-]?up|buildup',           re.I)),
     ('assoc_calc', re.compile(r'assoc[\s_\-]?calc|calc[\s_\-]?time', re.I)),
-    ('dist_pay',   re.compile(r'dist',                               re.I)),
+    ('distance',   re.compile(r'^(?:distance|dist|kms?|kilomet(?:re|er)s?)(?:[\s_()\-]+kms?\)?)?$', re.I)),
     ('assoc_pay',  re.compile(r'assoc[\s_\-]?(pay|pmt|payment)',     re.I)),
 ]
+
+
+def _chart_distance_km(value: object) -> float | None:
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(?:km[s]?)?', str(value).strip(), re.I)
+    if match:
+        distance = float(match[1])
+        if distance < float('inf'):
+            return distance
+    return None
 
 
 def _xlsx_val_to_mins(val: object) -> int:
@@ -1128,7 +1138,7 @@ def _xlsx_val_to_mins(val: object) -> int:
     if isinstance(val, int):
         return max(0, val)
     s = str(val).strip()
-    if not s or s in {'-', '–', '—'}:
+    if not s or s.startswith(('-', '−', '–', '—')):
         return 0
     if ':' in s:
         parts = s.split(':')
@@ -1174,7 +1184,7 @@ def _parse_xlsx_sheet(rows: list) -> tuple[dict, list[str]]:
             header_idx = i
             for j, c in enumerate(cells):
                 for field, pat in _XLSX_CHART_COLS:
-                    if field not in col_map and c and pat.search(c):
+                    if field not in col_map and c and pat.search(c.replace('_', ' ')):
                         col_map[field] = j
             break
 
@@ -1220,13 +1230,17 @@ def _parse_xlsx_sheet(rows: list) -> tuple[dict, list[str]]:
         ap = _get(row, 'assoc_pay')
         ac = _get(row, 'assoc_calc')
         bu = _get(row, 'build_up')
-        if any(v > 0 for v in (un, ap, ac, bu)):
+        distance_col = col_map.get('distance')
+        distance = _chart_distance_km(row[distance_col]) if distance_col is not None and distance_col < len(row) else None
+        if distance is not None or any(v > 0 for v in (un, ap, ac, bu)):
             chart[diag] = {
                 'unAssocMins':      un,
                 'assocPaymentMins': ap,
                 'assocCalcMins':    ac,
                 'buildUpMins':      bu,
             }
+            if distance is not None:
+                chart[diag]['distanceKm'] = distance
 
     warnings: list[str] = []
     if rows_found > 0 and len(chart) < 5:
@@ -1274,7 +1288,7 @@ def _parse_chart_xlsx(file_bytes: bytes) -> tuple[dict, list[str]]:
 
 def _parse_chart_text(text: str) -> tuple[dict, list[str]]:
     """Parse the assoc chart from OCR-or-text-extracted content into the full
-    4-field-per-diagram model (un-assoc, assoc-pay, assoc-calc, build-up).
+    per-diagram model (distance, un-assoc, assoc-pay, assoc-calc, build-up).
 
     Per-row column order on the physical chart (after the day-of-operation
     abbreviation `.MTWTF.` etc.):
@@ -1322,9 +1336,9 @@ def _parse_chart_text(text: str) -> tuple[dict, list[str]]:
         # Anchor parsing after the distance value — that's how we tell shift
         # length apart from the cells we care about.
         after_diag = line[m.end():]
-        dist_m = re.search(r'\d{2,3}\.\d{1,3}', after_diag)
+        dist_m = re.search(r'\b\d{1,2}:\d{2}\s+(\d+(?:\.\d+)?)\b(?![.:])', after_diag)
         if not dist_m:
-            # No distance found — partial OCR row, skip silently
+            warnings.append(f"Diagram {diag}: could not read chart distance; row skipped.")
             continue
         after_dist = after_diag[dist_m.end():]
 
@@ -1340,7 +1354,7 @@ def _parse_chart_text(text: str) -> tuple[dict, list[str]]:
         # Last cell: is it the build-up?  Has '+' prefix, OR is a dash and
         # we have ≥3 cells (so dist-pay/assoc-calc/build-up positions all present).
         build_up_str = '-'
-        if cells[-1].startswith('+'):
+        if cells[-1] != '-' and (cells[-1].startswith(('+', '-', '−')) or len(cells) >= 5):
             build_up_str = cells[-1]
             cells = cells[:-1]
         elif cells[-1] == '-' and len(cells) >= 3:
@@ -1367,7 +1381,7 @@ def _parse_chart_text(text: str) -> tuple[dict, list[str]]:
         ap_min = _mins(assoc_pay_str)
         dp_min = _mins(dist_pay_str)
         ac_min = _mins(assoc_calc_str)
-        bu_min = _mins(build_up_str)
+        bu_min = 0 if build_up_str.startswith(('-', '−')) else _mins(build_up_str)
 
         # Sum check.  Allow 1-min slop for HH:MM rounding artefacts on the chart.
         sum_diff = (un_min + ap_min + dp_min) - ac_min
@@ -1389,6 +1403,7 @@ def _parse_chart_text(text: str) -> tuple[dict, list[str]]:
 
         if any(v > 0 for v in (un_min, ap_min, ac_min, bu_min)):
             chart[diag] = {
+                'distanceKm':       float(dist_m[1]),
                 'unAssocMins':      un_min,
                 'assocPaymentMins': ap_min,
                 'assocCalcMins':    ac_min,
@@ -1498,30 +1513,42 @@ def _ocr_image(file_bytes_or_image) -> str:
 
 
 def _parse_csv_text(text: str) -> tuple[dict, list[str]]:
-    """Parse `diagram,un_assoc_mins,assoc_payment_mins[,assoc_calc_mins,build_up_mins]`
-    CSV from plain text.  Backwards-compatible with the 3-column legacy format."""
+    """Read named chart columns or the legacy positional CSV (distance last)."""
     chart: dict = {}
     warnings: list[str] = []
-    for line in text.splitlines():
-        parts = [p.strip().strip('"') for p in line.split(',')]
-        if not parts[0]:
+    fields = ('diagram', 'un_assoc', 'assoc_pay', 'assoc_calc', 'build_up', 'distance')
+    columns = dict(zip(fields, range(len(fields))))
+    for parts in csv.reader(io.StringIO(text.lstrip('\ufeff'))):
+        if not parts or not any(p.strip() for p in parts):
             continue
-        if re.match(r'[a-zA-Z]', parts[0]):
-            continue  # skip header rows
-        diag = parts[0]
+        headers = {name: i for name, pattern in _XLSX_CHART_COLS
+                   for i, part in enumerate(parts) if pattern.search(part.replace('_', ' '))}
+        if 'diagram' in headers:
+            columns = headers
+            continue
+
+        def cell(field: str) -> str:
+            idx = columns.get(field)
+            return parts[idx].strip() if idx is not None and idx < len(parts) else ''
+
+        diag = cell('diagram')
+        if not diag:
+            continue
         try:
-            un_min  = int(parts[1]) if len(parts) > 1 else 0
-            ap_min  = int(parts[2]) if len(parts) > 2 else 0
-            ac_min  = int(parts[3]) if len(parts) > 3 else 0
-            bu_min  = int(parts[4]) if len(parts) > 4 else 0
+            un_min, ap_min, ac_min, bu_min = (
+                int(cell(field) or '0') for field in ('un_assoc', 'assoc_pay', 'assoc_calc', 'build_up')
+            )
         except ValueError:
+            warnings.append(f'Diagram {diag}: invalid minute value; row skipped.')
             continue
-        if any(v > 0 for v in (un_min, ap_min, ac_min, bu_min)):
+        distance = _chart_distance_km(cell('distance'))
+        if distance is not None or any(v > 0 for v in (un_min, ap_min, ac_min, bu_min)):
             entry: dict = {'unAssocMins': un_min, 'assocPaymentMins': ap_min}
             if ac_min > 0:
                 entry['assocCalcMins'] = ac_min
-            if bu_min > 0:
-                entry['buildUpMins'] = bu_min
+            entry['buildUpMins'] = bu_min
+            if distance is not None:
+                entry['distanceKm'] = distance
             chart[diag] = entry
     return chart, warnings
 
@@ -1592,6 +1619,12 @@ def parse_assoc_chart_file(file_bytes: bytes, filename: str) -> 'ParseAssocChart
             'Accepted: CSV (.csv), Excel (.xlsx), PDF (.pdf), or image '
             '(.png, .jpg, .jpeg, .webp, .bmp, .tiff).'
         )
+
+    for diagram, entry in chart.items():
+        if entry.get('buildUpMins', 0) > 0 and (
+            'distanceKm' not in entry or entry.get('assocCalcMins', 0) <= 0
+        ):
+            warnings.append(f'Diagram {diagram}: missing chart distance or Assoc Calc minutes; no build-up payable.')
 
     return ParseAssocChartResponse(
         source_file=filename,

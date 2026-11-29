@@ -19,6 +19,7 @@ v3.11 — corrected against actual payslip reconciliation ($7,336.55 test case):
 from __future__ import annotations
 from typing import Optional
 from decimal import Decimal, ROUND_HALF_UP
+from datetime import date, timedelta
 import json
 from pathlib import Path
 from models import (
@@ -210,6 +211,32 @@ def _comp(code: str, name: str, ea: str, units: str, rate_str: str,
     )
 
 
+def _assoc_build_up(day: DayState, shift_mins: int, base: float, codes: PayrollCodes,
+                    components: list[PayComponent], flags: list[str]) -> float:
+    if not day.diag_num or day.assoc_build_up_mins <= 0:
+        return 0.0
+    if day.assoc_distance_km is None or day.assoc_calc_mins <= 0:
+        flags.append("Assoc/un-assoc: chart distance or Assoc Calc minutes missing; re-upload the chart.")
+        return 0.0
+    if day.actual_km is None:
+        flags.append("Assoc/un-assoc: enter actual kilometres.")
+        return 0.0
+    if day.actual_km < day.assoc_distance_km or not 0 < shift_mins < day.assoc_calc_mins:
+        return 0.0
+
+    extra_mins = day.assoc_calc_mins - shift_mins
+    hours = r2_hrs(extra_mins / 60)
+    components.append(_comp(
+        codes.km or '1454', 'Assoc Wrk Time (Mileage)', 'Cl. 157.1(b) / Cl. 146.4',
+        f'{hours:.2f} hrs', f'${base:.5f}/hr', hours * base, date=day.date, cls='km-row',
+    ))
+    flags.append(
+        f"Assoc/un-assoc: {day.assoc_calc_mins} chart min − {shift_mins} shift min "
+        f"= {extra_mins} payable min (actual distance meets chart minimum)."
+    )
+    return hours
+
+
 # ─── Per-day calculation ──────────────────────────────────────────
 
 def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
@@ -275,7 +302,7 @@ def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
             flags.append(f"Layback: {win['layback_hrs']:.2f} hrs after scheduled "
                          f"({day.r_end} → {day.a_end}) — included in effective window (Cl. 131).")
     
-    km = day.km
+    km = day.actual_km if day.actual_km is not None else day.km
     km_credited = get_km_credit(km) if km > 0 else None
     
     day_type = "ph" if is_ph else ("sunday" if is_sun else ("saturday" if is_sat else "weekday"))
@@ -297,7 +324,7 @@ def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
     # ─── Cross-midnight split (v3.53) ──────────────────────────────────────────
     # When actual shift crosses midnight (cm=True), split the effective window at
     # midnight: pre-midnight hours at sign-on day rates, post-midnight hours at
-    # next day rates. For PH+OT: loading and OT rate both stack (option d confirmed).
+    # next day rates. Scheduled PH overtime is paid at 200%, without stacking.
     _DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
     cm_split = day.cm and win['eff_e'] > 1440 and next_dow is not None
 
@@ -640,42 +667,7 @@ def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
                     cfg.add_loading, date=day.date, cls='pen-row',
                 ))
     
-    # 1454 "Assoc Wrk Time (Mileage)" per Cl. 157.1(b) / Cl. 146.4
-    # Formula: Build Up = max(0, Un-Assoc + Assoc Payment + Distance Payment − Shift Length)
-    # "Shift Length" = the EFFECTIVE paid window: max(r_hrs, lift-up window).
-    # When lift-up is claimed and extends beyond r_hrs, the driver is already
-    # being paid for that extra time — the build-up competes against the effective
-    # window, not just the scheduled hours. E.g. diagram 3155 with lift-up 01:06→10:32
-    # gives an effective window of 9:26 > assoc calc of 8:30 → no build-up.
-    sched_hrs = day.r_hrs if day.r_hrs > 0 else actual_hrs
-    # Use the effective lift-up window if it's larger than scheduled r_hrs.
-    # win['worked_hrs'] already reflects the full window when claim_active is True.
-    if win.get('claim_active') and worked_hrs > sched_hrs:
-        sched_hrs = worked_hrs
-    un_assoc  = day.un_assoc_hrs  or 0.0
-    assoc_pay = day.assoc_payment_hrs or 0.0
-    dist_pay  = km_credited or 0.0
-    total_credit = un_assoc + assoc_pay + dist_pay
-    # Use the chart's pre-computed build-up only when lift-up hasn't extended
-    # the window (otherwise the static value would over-pay).
-    liftup_extends = win.get('claim_active') and worked_hrs > (day.r_hrs or actual_hrs)
-    if day.assoc_build_up_hrs > 0 and not liftup_extends:
-        build_up = r2_hrs(day.assoc_build_up_hrs)
-    else:
-        build_up = r2_hrs(max(0.0, total_credit - sched_hrs))
-    if build_up > 0:
-        b_rate = B  # Cl. 157.1(b): assoc/un-assoc build-up always at base rate
-        components.append(_comp(
-            codes.km or '1454',
-            f'Assoc Wrk Time (Mileage) — {km:.0f} km: '
-            f'un-assoc {un_assoc:.2f}h + assoc {assoc_pay:.2f}h + dist {dist_pay:.2f}h = {total_credit:.2f}h',
-            'Cl. 157.1(b) / Cl. 146.4', f'{build_up:.2f} hrs', f'${b_rate:.5f}/hr',
-            build_up * b_rate, date=day.date, cls='km-row',
-        ))
-        flags.append(
-            f"1454: un-assoc {un_assoc:.2f}h + assoc {assoc_pay:.2f}h + dist {dist_pay:.2f}h "
-            f"= {total_credit:.2f}h vs sched {sched_hrs:.2f}h → build-up +{build_up:.2f}h."
-        )
+    build_up = _assoc_build_up(day, win['eff_e'] - win['eff_s'], B, codes, components, flags)
     
     # Cl. 143.5 / Item 12 Sch.4B — flat $14.55 when actual shift > 10h and ≤ 16h
     if 10.0 < actual_hrs <= 16.0:
@@ -838,12 +830,18 @@ def compute_fortnight(req: CalculateRequest) -> CalculateResponse:
         d.is_short_fortnight = is_short
     
     # ─── Pass 1: per-day calc ─────────────────────────────────────────
+    holiday_dates = set(req.public_holidays)
+    next_holidays = [
+        (i + 1 < len(days) and days[i + 1].ph)
+        or (bool(holiday_dates) and (date.fromisoformat(d.date) + timedelta(days=1)).isoformat() in holiday_dates)
+        for i, d in enumerate(days)
+    ]
     day_results = []
     for i, d in enumerate(days):
         nd = days[i + 1] if i + 1 < len(days) else None
         day_results.append(
             compute_day(d, cfg, codes, req.unassoc_amt,
-                        next_ph=nd.ph if nd else False,
+                        next_ph=next_holidays[i],
                         next_dow=nd.dow if nd else ((d.dow + 1) % 7 if d.cm else None))
         )
     
@@ -863,27 +861,25 @@ def compute_fortnight(req: CalculateRequest) -> CalculateResponse:
 
         # Cross-midnight: split at midnight so each calendar-day portion
         # is paid at that day's WOBOD rate (e.g. Sat→Sun = 200% then 250%).
-        a_s_w = _to_mins(day.a_start) if day.a_start else None
-        a_e_w = _to_mins(day.a_end)   if day.a_end   else None
-        wobod_cm = day.cm and a_s_w is not None and a_e_w is not None
-        if wobod_cm:
+        window = _resolve_window(day)
+        if day.cm and window['a_e'] > 1440:
             segments = [
-                (r2_hrs((1440 - a_s_w) / 60), dow,             ''),
-                (r2_hrs(a_e_w / 60),           (dow + 1) % 7,  ' (post-midnight)'),
+                (r2_hrs((1440 - window['a_s']) / 60), dow, day.ph, ''),
+                (r2_hrs((window['a_e'] - 1440) / 60), (dow + 1) % 7, next_holidays[i], ' (post-midnight)'),
             ]
         else:
-            segments = [(wobod_hrs, dow, '')]
+            segments = [(wobod_hrs, dow, day.ph, '')]
 
         new_comps: list[PayComponent] = []
         total_pay_w = 0.0
         all_pcts: list[int] = []
 
-        for seg_hrs, seg_dow, suffix in segments:
+        for seg_hrs, seg_dow, seg_ph, suffix in segments:
             if seg_hrs <= 0:
                 continue
-            if seg_dow == 0:
+            if seg_ph or seg_dow == 0:
                 pct, clause, code = 250, 'Cl. 140.4(d)', '1110'
-                name = 'Overtime @ 250%'
+                name = 'Overtime @ 250% (public holiday)' if seg_ph else 'Overtime @ 250%'
             elif seg_dow == 6:
                 pct, clause, code = 200, 'Cl. 140.4(c)', '1110'
                 name = 'Overtime @ 200%'
@@ -920,32 +916,10 @@ def compute_fortnight(req: CalculateRequest) -> CalculateResponse:
             )
             dr.components.append(exp_comp)
             dr.total_pay = r2(dr.total_pay + exp_comp.amount)
-        # 1454 Assoc Wrk Time (Mileage) — applies to WOBOD days too (Cl. 157.1(b) / Cl. 146.4)
-        km = day.km or 0.0
-        km_credited_w = get_km_credit(km) if km > 0 else None
-        un_assoc_w  = day.un_assoc_hrs or 0.0
-        assoc_pay_w = day.assoc_payment_hrs or 0.0
-        dist_pay_w  = km_credited_w or 0.0
-        total_credit_w = un_assoc_w + assoc_pay_w + dist_pay_w
-        sched_hrs_w = day.r_hrs if day.r_hrs > 0 else wobod_hrs
-        if day.assoc_build_up_hrs > 0:
-            build_up_w = r2_hrs(day.assoc_build_up_hrs)
-        else:
-            build_up_w = r2_hrs(max(0.0, total_credit_w - sched_hrs_w))
+        build_up_w = _assoc_build_up(day, window['eff_e'] - window['eff_s'], B, codes, dr.components, dr.flags)
         if build_up_w > 0:
-            km_comp_w = _comp(
-                codes.km or '1454',
-                f'Assoc Wrk Time (Mileage) — {km:.0f} km: '
-                f'un-assoc {un_assoc_w:.2f}h + assoc {assoc_pay_w:.2f}h + dist {dist_pay_w:.2f}h = {total_credit_w:.2f}h',
-                'Cl. 157.1(b) / Cl. 146.4', f'{build_up_w:.2f} hrs', f'${B:.5f}/hr',
-                build_up_w * B, date=day.date, cls='km-row',
-            )
-            dr.components.append(km_comp_w)
-            dr.total_pay = r2(dr.total_pay + km_comp_w.amount)
-            dr.flags.append(
-                f"1454: un-assoc {un_assoc_w:.2f}h + assoc {assoc_pay_w:.2f}h + dist {dist_pay_w:.2f}h "
-                f"= {total_credit_w:.2f}h vs sched {sched_hrs_w:.2f}h → build-up +{build_up_w:.2f}h."
-            )
+            dr.total_pay = r2(dr.total_pay + dr.components[-1].amount)
+            dr.paid_hrs = r2_hrs(dr.paid_hrs + build_up_w)
         # Replace the sentinel flag with a real description
         dr.flags = [f for f in dr.flags if not f.startswith('__WOBOD_PENDING__')]
         if len(all_pcts) > 1:

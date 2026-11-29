@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react'
 import { useFortnightContext } from '../context/FortnightContext'
 import { parseDate } from '../utils/dateUtils'
 import { getPhsForFortnight, NSW_PUBLIC_HOLIDAYS } from '../utils/nswPublicHolidays'
-import type { SimpleUploadState, AssocChart, ParsedRosterData, ParsedScheduleData } from '../types'
+import type { SimpleUploadState, ParsedRosterData, ParsedScheduleData } from '../types'
 
 const DW = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
 
@@ -447,77 +447,6 @@ function AdminProvidedRow({ label, detail }: { label: string; detail: string | n
   )
 }
 
-// ── Assoc chart text parser (mirrors backend _parse_chart_text) ─────────────────
-
-const _DIAG_RE_G = /\b(3(?:15[1-9]|1[6][0-8]|6[5-9]\d|6[0-4]\d))\b/g
-const _DIAG_RE   = /\b(3(?:15[1-9]|1[6][0-8]|6[5-9]\d|6[0-4]\d))\b/
-const _DIAG_SET  = new Set([
-  ...Array.from({ length: 18 }, (_, i) => 3151 + i),
-  ...Array.from({ length: 14 }, (_, i) => 3651 + i),
-])
-
-function _mins(t: string): number {
-  const [h, m] = t.split(':').map(Number)
-  const v = h * 60 + (m || 0)
-  return v >= 0 && v <= 1439 ? v : 0
-}
-
-function parseChartText(text: string): { chart: AssocChart; warnings: string[] } {
-  const chart: AssocChart = {}
-  const warnings: string[] = []
-  let diagFound = 0
-  const lines = text.split('\n')
-
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim()
-    // find every diagram number on this line (handles cases where OCR puts multiple on one line)
-    const diagMatches = [...trimmed.matchAll(_DIAG_RE_G)]
-    for (const dm of diagMatches) {
-      const diag = dm[1]
-      if (!_DIAG_SET.has(parseInt(diag))) continue
-      diagFound++
-
-      // Combine current line + next 3 lines into one window.
-      // Table OCR often puts each column on its own line; looking ahead
-      // ensures we collect the time values even when they aren't inline.
-      const window = [trimmed, lines[i + 1] ?? '', lines[i + 2] ?? '', lines[i + 3] ?? ''].join(' ')
-      const times = [...window.matchAll(/\b(\d{1,2}:\d{2})\b/g)].map(m => m[1])
-      if (times.length < 2) continue
-
-      const unMins  = _mins(times[0])
-      const ascMins = _mins(times[1])
-      if (unMins > 0 || ascMins > 0) chart[diag] = { unAssocMins: unMins, assocPaymentMins: ascMins }
-    }
-  }
-
-  if (diagFound === 0)
-    warnings.push('No Mt Victoria diagram numbers (3151–3168 / 3651–3664) found. Is this the correct chart?')
-  return { chart, warnings }
-}
-
-/** Scale up + greyscale + contrast — dramatically improves Tesseract accuracy on table images. */
-function preprocessImageForOCR(file: File): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    const url = URL.createObjectURL(file)
-    img.onload = () => {
-      try {
-        const scale = img.naturalWidth < 2000 ? 2 : 1
-        const canvas = document.createElement('canvas')
-        canvas.width  = img.naturalWidth  * scale
-        canvas.height = img.naturalHeight * scale
-        const ctx2d = canvas.getContext('2d')!
-        ctx2d.filter = 'grayscale(100%) contrast(160%)'
-        ctx2d.drawImage(img, 0, 0, canvas.width, canvas.height)
-        URL.revokeObjectURL(url)
-        canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Canvas toBlob failed')), 'image/png')
-      } catch (e) { URL.revokeObjectURL(url); reject(e) }
-    }
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Image load failed')) }
-    img.src = url
-  })
-}
-
 // ── AssocChartCard ──────────────────────────────────────────────────────────────
 
 // Hardcoded baseline rows for the chart table.  Any diagram from the uploaded
@@ -556,55 +485,6 @@ function AssocChartCard() {
 
   async function handleFile(file: File) {
     setFileError(null)
-    const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
-
-    // ── CSV / TXT: client-side parse ──────────────────────────────────────────
-    if (ext === 'csv' || ext === 'txt') {
-      const text = await file.text()
-      const err = ctx.loadAssocChartCsv(text)
-      if (err) setFileError(err)
-      else markSaved()
-      return
-    }
-
-    // ── Image: Tesseract.js client-side OCR ───────────────────────────────────
-    if (['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff', 'tif'].includes(ext)) {
-      setUploading(true)
-      try {
-        // Pre-process: greyscale + contrast boost + 2× scale if image is small
-        const processed = await preprocessImageForOCR(file)
-
-        // Dynamic import keeps tesseract.js out of the initial bundle
-        const { createWorker } = await import('tesseract.js')
-        const worker = await createWorker('eng')
-        // PSM 6 = "assume a single uniform block of text" — best for table images
-        await worker.setParameters({ tessedit_pageseg_mode: '6' as any })
-        const { data: { text } } = await worker.recognize(processed)
-        await worker.terminate()
-
-        const { chart, warnings } = parseChartText(text)
-        // Build CSV and load — even if all values are zero we show the result
-        const csvLines = ['diagram,un_assoc_mins,assoc_payment_mins',
-          ...Object.entries(chart).map(([d, e]) => `${d},${e.unAssocMins},${e.assocPaymentMins}`)]
-        if (Object.keys(chart).length > 0) {
-          const err = ctx.loadAssocChartCsv(csvLines.join('\n'))
-          if (err) setFileError(err)
-          else if (warnings.length) setFileError(`Saved ✓ — with warnings: ${warnings.join('; ')}`)
-          else markSaved()
-        } else {
-          setFileError(warnings[0] ?? 'No non-zero diagram data found. Check the image is the correct chart, or use the CSV template.')
-        }
-      } catch (e) {
-        setFileError(`OCR failed: ${(e as Error).message}`)
-      } finally {
-        setUploading(false)
-      }
-      return
-    }
-
-    // ── PDF: send to backend (pdfplumber, no tesseract needed) ────────────────
-    // v3.26/v3.28: route through the admin endpoint so the parsed result
-    // persists server-side for all drivers.  Requires admin sign-in.
     setUploading(true)
     try {
       const form = new FormData(); form.append('file', file)
@@ -666,7 +546,7 @@ function AssocChartCard() {
       '3662,0,0,0,0',
       '3664,0,0,0,0',
     ]
-    const blob = new Blob([rows.join('\n')], { type: 'text/csv' })
+    const blob = new Blob([rows.map((row, i) => `${row},${i === 0 ? 'distance_km' : ''}`).join('\n')], { type: 'text/csv' })
     const url = URL.createObjectURL(blob)
     Object.assign(document.createElement('a'), {
       href: url, download: 'assoc_unassoc_chart.csv',
@@ -686,9 +566,9 @@ function AssocChartCard() {
         }
       </h2>
       <p className="note" style={{marginBottom:8}}>
-        The chart provides Un-associated and Associated Payment times per diagram number, used to compute
-        the "build-up" hours (code 1454) via: <em>max(0, un-assoc + assoc + dist_credit − shift_length)</em>.
-        Upload the chart as-received from the depot: Excel (.xlsx), CSV, PDF, or image. The column headers are detected automatically.
+        For diagrams with positive Build Up mins, code 1454 pays the difference between Assoc Calc
+        mins and the calculated shift length at base rate, only if actual kilometres meet the chart distance.
+        Upload the depot chart as Excel (.xlsx), CSV, PDF, or image. Re-upload older charts that are missing distances.
         Rows highlighted in blue have non-zero values.
       </p>
       <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center',marginBottom:12}}>
@@ -716,17 +596,18 @@ function AssocChartCard() {
         <thead>
           <tr>
             <th>Diagram</th>
+            <th>Distance (km)</th>
             <th>Un-assoc mins</th>
             <th>Un-assoc hrs</th>
             <th>Assoc payment mins</th>
             <th>Assoc payment hrs</th>
             <th title="Un-assoc + Assoc Payment + Dist Pay (pre-computed)">Assoc Calc mins</th>
-            <th title="Build-up from physical chart (used directly when > 0)">Build Up mins</th>
+            <th title="Positive values qualify the diagram for the build-up comparison">Build Up mins</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td colSpan={7} style={{
+            <td colSpan={8} style={{
               fontWeight:600, background:'var(--blue-bg)', color:'var(--blue-text)',
               padding:'3px 8px', fontSize:10, letterSpacing:'0.05em', textTransform:'uppercase',
             }}>
@@ -739,6 +620,7 @@ function AssocChartCard() {
             return (
               <tr key={diag} style={nonZero ? {background:'var(--blue-bg)'} : undefined}>
                 <td style={{fontWeight:600}}>{diag}</td>
+                <td>{entry.distanceKm ?? '—'}</td>
                 <td>{entry.unAssocMins}</td>
                 <td>{(entry.unAssocMins / 60).toFixed(2)}</td>
                 <td>{entry.assocPaymentMins}</td>
@@ -752,7 +634,7 @@ function AssocChartCard() {
             )
           })}
           <tr>
-            <td colSpan={7} style={{
+            <td colSpan={8} style={{
               fontWeight:600, background:'var(--blue-bg)', color:'var(--blue-text)',
               padding:'3px 8px', fontSize:10, letterSpacing:'0.05em', textTransform:'uppercase',
             }}>
@@ -765,6 +647,7 @@ function AssocChartCard() {
             return (
               <tr key={diag} style={nonZero ? {background:'var(--blue-bg)'} : undefined}>
                 <td style={{fontWeight:600}}>{diag}</td>
+                <td>{entry.distanceKm ?? '—'}</td>
                 <td>{entry.unAssocMins}</td>
                 <td>{(entry.unAssocMins / 60).toFixed(2)}</td>
                 <td>{entry.assocPaymentMins}</td>

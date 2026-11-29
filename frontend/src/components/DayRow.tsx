@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useFortnightContext } from '../context/FortnightContext'
 import { parseDate } from '../utils/dateUtils'
 import { LEAVE_CATS } from '../utils/eaRules'
+import { requiresActualKm } from '../utils/assocPayment'
 import type { DayResult, TimeSource } from '../types'
 
 const DW = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
@@ -36,6 +37,7 @@ export default function DayRow({ index: i }: { index: number }) {
   const day     = ctx.days[i]
   const preview = ctx.previews[i]
   const d       = parseDate(day.date)
+  const displayedKm = day.actualKm ?? day.km
 
   const isOff      = day.diag === 'OFF'
   const isAdo      = day.diag === 'ADO'
@@ -108,7 +110,7 @@ export default function DayRow({ index: i }: { index: number }) {
         {!isOffOrAdo && day.aStart && (
           <span className="day-roster-info" style={{ marginLeft: 4 }}>
             {day.aStart}–{day.aEnd}
-            {day.km > 0 ? ` · ${day.km % 1 === 0 ? day.km.toFixed(0) : day.km.toFixed(1)} km` : ''}
+            {displayedKm > 0 ? ` · ${displayedKm % 1 === 0 ? displayedKm.toFixed(0) : displayedKm.toFixed(1)} km` : ''}
           </span>
         )}
 
@@ -199,6 +201,8 @@ function WorkForm({
 }) {
   const ctx     = useFortnightContext()
   const day     = ctx.days[i]
+  const chartEntry = ctx.assocChart[day.diagNum || '']
+  const actualKmRequired = requiresActualKm(day, chartEntry)
   const preview = ctx.previews[i]
   const ch = (k: keyof typeof day, v: any) => ctx.setDay(i, { [k]: v } as any)
 
@@ -350,9 +354,9 @@ function WorkForm({
                   />
                 </div>
               </div>
-              {day.km > 0 && (
+              {day.actualKm !== undefined && (
                 <p className="note" style={{ marginTop: 6, color: 'var(--text2)' }}>
-                  {day.km.toFixed(3)} km
+                  {day.actualKm.toFixed(3)} km actual
                 </p>
               )}
             </div>
@@ -361,13 +365,27 @@ function WorkForm({
           {/* Controls row: KM + toggles */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 20, flexWrap: 'wrap', marginBottom: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <label style={{ textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 0 }}>KM</label>
+              <label htmlFor={`actual-km-${i}`} style={{ textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 0 }}>
+                Actual km{actualKmRequired ? ' (required)' : ''}
+              </label>
               <input
+                id={`actual-km-${i}`}
                 type="number" min="0" step="0.001"
-                value={day.km || ''}
-                onChange={e => ch('km', parseFloat(e.target.value) || 0)}
+                required={actualKmRequired}
+                value={day.actualKm ?? ''}
+                onChange={e => {
+                  const km = e.target.valueAsNumber
+                  ctx.setDay(i, { actualKm: Number.isFinite(km) && km >= 0 ? km : undefined })
+                }}
                 style={{ width: 120 }}
               />
+              {actualKmRequired && (
+                <span className="note">
+                  {chartEntry?.distanceKm !== undefined
+                    ? `Chart minimum: ${chartEntry.distanceKm} km`
+                    : 'Chart distance missing; re-upload the chart to enable build-up.'}
+                </span>
+              )}
             </div>
 
             <ToggleGroup

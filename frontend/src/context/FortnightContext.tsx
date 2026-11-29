@@ -9,8 +9,9 @@ import type {
   TimeSource, AssocChart,
 } from '../types'
 import { DEFAULT_CONFIG, DEFAULT_CODES, previewDay } from '../utils/calcPreview'
+import { hasActualKm, requiresActualKm } from '../utils/assocPayment'
 import { ROSTER } from '../constants/roster'
-import { toSunday, makeFortnight, parseDate } from '../utils/dateUtils'
+import { toSunday, makeFortnight, parseDate, dateStr } from '../utils/dateUtils'
 
 const LS_CFG     = 'mvwc_config'
 const LS_CODES   = 'mvwc_codes'
@@ -248,7 +249,6 @@ interface Ctx {
   weekendScheduleUpload: SimpleUploadState<ParsedScheduleData>
   // v3.12: assoc/un-assoc chart
   assocChart: AssocChart; assocChartIsCustom: boolean
-  loadAssocChartCsv: (csvText: string) => string | null  // returns error or null
   loadAssocChartDirect: (chart: AssocChart) => void      // v3.37: direct from server upload
   resetAssocChart: () => void
   // v3.26: admin sign-in (sessionStorage-backed) + per-browser session id.
@@ -358,12 +358,16 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
   weSchedRef.current = weekendScheduleUpload.result
 
   const previews = useMemo(
-    () => days.map((d, i) => previewDay(
-      d, config, codes, unassocAmt, assocChart,
-      days[i + 1]?.ph ?? false,
-      days[i + 1]?.dow ?? (d.cm ? (d.dow + 1) % 7 : null),
-    )),
-    [days, config, codes, unassocAmt, assocChart],
+    () => days.map((d, i) => {
+      const nextDate = parseDate(d.date)
+      nextDate.setDate(nextDate.getDate() + 1)
+      return previewDay(
+        d, config, codes, unassocAmt, assocChart,
+        Boolean(days[i + 1]?.ph || publicHolidays.includes(dateStr(nextDate))),
+        days[i + 1]?.dow ?? (d.cm ? (d.dow + 1) % 7 : null),
+      )
+    }),
+    [days, config, codes, unassocAmt, assocChart, publicHolidays],
   )
   // v3.11: short fortnight detection now considers BOTH diag === 'ADO' AND wasAdo
   // (the latter handles cases where user worked an ADO day as WOBOD).
@@ -395,46 +399,6 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
       }).catch(() => undefined)
     }
   }, [config, codes, unassocAmt, adminPassword])
-
-  /** Parse a CSV upload for the assoc/unassoc chart.
-   *  Columns: diagram, un_assoc_mins, assoc_payment_mins[, assoc_calc_mins, build_up_mins]
-   *  Header row optional. Returns null on success, error message on failure. */
-  const loadAssocChartCsv = useCallback((csvText: string): string | null => {
-    try {
-      const lines = csvText.trim().split(/\r?\n/).filter(l => l.trim())
-      if (!lines.length) return 'Empty file'
-      const chart: AssocChart = {}
-      let skipped = 0
-      for (const line of lines) {
-        const cols = line.split(',').map(c => c.trim().replace(/^"|"$/g, ''))
-        if (!cols[0]) continue
-        // Skip header rows
-        if (/[a-zA-Z]/.test(cols[0])) { skipped++; continue }
-        const diag     = cols[0]
-        const unMin    = parseInt(cols[1] ?? '0', 10) || 0
-        const assMin   = parseInt(cols[2] ?? '0', 10) || 0
-        // Optional cols 4+5: assoc_calc_mins, build_up_mins
-        const calcMin  = cols[3] !== undefined ? (parseInt(cols[3], 10) || 0) : undefined
-        const buildMin = cols[4] !== undefined ? (parseInt(cols[4], 10) || 0) : undefined
-        if (unMin > 0 || assMin > 0 || (calcMin ?? 0) > 0 || (buildMin ?? 0) > 0) {
-          chart[diag] = {
-            unAssocMins: unMin, assocPaymentMins: assMin,
-            ...(calcMin  !== undefined ? { assocCalcMins: calcMin  } : {}),
-            ...(buildMin !== undefined ? { buildUpMins:   buildMin } : {}),
-          }
-        }
-      }
-      if (!Object.keys(chart).length && skipped === lines.length) {
-        return 'No valid rows found (header-only or all zeros?)'
-      }
-      toLS(LS_AC, chart)
-      setAssocChart(chart)
-      setAssocChartIsCustom(true)
-      return null
-    } catch (e) {
-      return `Parse error: ${(e as Error).message}`
-    }
-  }, [])
 
   const resetAssocChart = useCallback(() => {
     try { localStorage.removeItem(LS_AC) } catch {}
@@ -592,6 +556,7 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
       return {
         ...d,
         diagNum: ts.diagNum,
+        actualKm: ts.diagNum === d.diagNum ? d.actualKm : undefined,
         rStart: ts.info.sign_on, rEnd: ts.info.sign_off,
         cm: ts.info.cm, rHrs: ts.info.r_hrs, km: ts.info.km,
         timeSource: 'schedule',
@@ -875,6 +840,7 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
         diag: diagName,
         diagNum,
         rStart, rEnd, cm, rHrs, km,
+        actualKm: diagNum === day.diagNum ? day.actualKm : undefined,
         aStart: rStart || '',
         aEnd:   rEnd   || '',
         timeSource: 'manual',
@@ -902,7 +868,7 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
         aStart: '', aEnd: '',
         timeSource: 'manual',
         claimLiftupLayback: day.claimLiftupLayback ?? true,
-        wobod: !!day.ph, km: 0,  // auto-WOBOD when driver marks worked on a holiday
+        wobod: !!day.ph, km: 0, actualKm: undefined,  // auto-WOBOD when driver marks worked on a holiday
         wasAdo,  // v3.11
       }
       return n
@@ -933,6 +899,7 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
         _origDiag: undefined, _origDiagNum: undefined,
         manualDiag: null, manualDiagInput: '', workedOnOff: false,
         rStart, rEnd, cm, rHrs, km, timeSource,
+        actualKm: origDiagNum === day.diagNum ? day.actualKm : undefined,
         aStart: rStart || '', aEnd: rEnd || '',
         claimLiftupLayback: true,
         wobod: false, leaveCat: 'none',
@@ -1030,6 +997,11 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
 
   const calculate = useCallback(async (): Promise<boolean> => {
     if (!days.length) return false
+    const missingKm = days.filter(d => requiresActualKm(d, assocChart[d.diagNum || '']) && !hasActualKm(d))
+    if (missingKm.length) {
+      setCalcError(`Enter actual kilometres for ${missingKm.map(d => `${d.date} (diagram ${d.diagNum})`).join(', ')}.`)
+      return false
+    }
     setCalcing(true); setCalcError(null)
     // v3.11: short fortnight detection now respects wasAdo (handles ADO-day overrides)
     const isShort = days.some(d => d.diag === 'ADO' || d.wasAdo)
@@ -1039,11 +1011,9 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
       return {
         ...d,
         isShortFortnight: isShort,
-        unAssocHrs:       entry ? entry.unAssocMins        / 60 : 0,
-        assocPaymentHrs:  entry ? entry.assocPaymentMins   / 60 : 0,
-        // When the physical chart has a pre-computed "Build Up" value, send it so
-        // the backend uses it directly instead of re-deriving from the formula.
-        assocBuildUpHrs:  (entry?.buildUpMins ?? 0) > 0 ? entry!.buildUpMins! / 60 : 0,
+        assocCalcMins: entry?.assocCalcMins,
+        assocBuildUpMins: entry?.buildUpMins,
+        assocDistanceKm: entry?.distanceKm,
       }
     })
     try {
@@ -1104,7 +1074,7 @@ export function FortnightProvider({ children }: { children: ReactNode }) {
       setConfig, setCodes, setUnassocAmt, saveConfig, saveCodes,
       rosterUpload, payslipUpload,
       masterRosterUpload, fnRosterUpload, weekdayScheduleUpload, weekendScheduleUpload,
-      assocChart, assocChartIsCustom, loadAssocChartCsv, loadAssocChartDirect, resetAssocChart,
+      assocChart, assocChartIsCustom, loadAssocChartDirect, resetAssocChart,
       adminPassword, setAdminPassword, sessionId,
       authJwt, authUser, signIn, signOut,
       result, calculating, calcError,

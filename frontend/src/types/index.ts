@@ -25,6 +25,7 @@ export interface DayState {
   aEnd: string;
   timeSource: TimeSource;
   km: number;
+  actualKm?: number;
   claimLiftupLayback: boolean;
   wobod: boolean;
   leaveCat: string;
@@ -35,12 +36,6 @@ export interface DayState {
   // NEW v3.11: track if this day was originally an ADO before manual override
   // so the fortnight-level short/long detection still works after override.
   wasAdo?: boolean;
-  // NEW v3.12: populated from the assoc/unassoc chart before sending to backend.
-  unAssocHrs?: number;
-  assocPaymentHrs?: number;
-  // When the physical chart has a pre-computed "Build Up" value, this is sent so
-  // the backend uses it directly instead of re-deriving from the formula.
-  assocBuildUpHrs?: number;
 }
 
 // ─── Assoc/Un-assoc Payments Chart (Cl. 157.1(b) / Cl. 146.4) ───────────────
@@ -49,8 +44,9 @@ export interface AssocChartEntry {
   assocPaymentMins: number;
   /** un_assoc + assoc_payment + dist_pay (pre-computed by depot, in minutes) */
   assocCalcMins?: number;
-  /** max(0, assocCalcMins − shift_mins) from physical chart; used directly as 1454 build-up */
+  /** Positive values make the diagram eligible for the build-up comparison. */
   buildUpMins?: number;
+  distanceKm?: number;
 }
 /** keyed by diagram number string e.g. "3155" */
 export type AssocChart = Record<string, AssocChartEntry>

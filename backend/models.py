@@ -11,7 +11,7 @@ v3.11 changes:
 - Added fortnight_components list to CalculateResponse for payslip-format display
 - claim_liftup_layback unchanged from v3.10
 """
-from typing import Optional
+from typing import Optional, Union
 from pydantic import BaseModel, Field, ConfigDict
 from pydantic.alias_generators import to_camel
 
@@ -48,19 +48,16 @@ class DayState(CamelModel):
     a_end: str = ''
     wobod: bool = False
     km: float = 0.0
+    actual_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     leave_cat: str = 'none'
     is_short_fortnight: bool = False
     claim_liftup_layback: bool = True
     # NEW v3.11: track if this day was originally an ADO before manual override
     # so the fortnight-level short/long detection still works after override.
     was_ado: bool = False
-    # NEW v3.12: assoc/un-assoc chart values (populated by frontend from uploaded chart).
-    # Used in the Cl. 157.1(b) build-up formula for 1454.
-    un_assoc_hrs: float = 0.0
-    assoc_payment_hrs: float = 0.0
-    # When > 0, use this directly as the 1454 build-up (from the physical chart's
-    # pre-computed "Build Up" column) instead of re-deriving from the formula.
-    assoc_build_up_hrs: float = 0.0
+    assoc_calc_mins: int = 0
+    assoc_build_up_mins: int = 0
+    assoc_distance_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class RateConfig(CamelModel):
@@ -250,9 +247,8 @@ class ParsedScheduleResponse(BaseModel):
 
 class ParseAssocChartResponse(BaseModel):
     """Response for /api/parse-assoc-chart.
-    chart: keys are diagram numbers (e.g. "3155"), values are minute counts.
-    Only diagrams with at least one non-zero value are included.
+    Chart values include minute counts and, when available, distance in km.
     """
     source_file: str
-    chart: dict[str, dict[str, int]]  # {"3155": {"unAssocMins": 0, "assocPaymentMins": 30}}
+    chart: dict[str, dict[str, Union[int, float]]]
     warnings: list[str] = Field(default_factory=list)
