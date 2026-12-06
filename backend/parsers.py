@@ -177,26 +177,15 @@ def parse_roster_zip(file_bytes: bytes, filename: str) -> ParsedRosterResponse:
             lines_data[str(line_num)] = days
         if len(days) != 14:
             text_warnings.append(f'Line {line_num}: expected 14 days, got {len(days)}.')
-    # Only surface text-pass warnings when that pass actually produced lines;
-    # printed table PDFs can leave spurious regex matches (and 0-day warnings)
-    # that the table pass below resolves cleanly.
-    if lines_data:
-        warnings.extend(text_warnings)
-
-    # ── Approach 2: table-extraction fallback ────────────────────────────────────
-    # The real printed "Intercity Drivers Roster" PDF has crew names between the
-    # line number and the day entries, so the regex above never matches.
-    # pdfplumber.extract_tables() preserves cell boundaries and handles it cleanly.
+    # Printed fortnight grids can produce partial text matches. Their date
+    # headers, not the order of flattened text, determine the duty dates.
     crew_names: dict[str, str] = {}
-    if not lines_data:
-        is_zip = False
-        try:
-            with ZipFile(io.BytesIO(file_bytes)) as zf:
-                is_zip = 'manifest.json' in zf.namelist()
-        except Exception:
-            pass
-        if not is_zip:
-            lines_data, crew_names = _parse_roster_from_pdf_tables(file_bytes, warnings)
+    printed_fortnight = (line_type == 'fortnight' and file_bytes.startswith(b'%PDF')
+                         and 'Intercity Drivers Roster' in text)
+    if printed_fortnight or (not lines_data and not file_bytes.startswith(b'PK')):
+        lines_data, crew_names = _parse_roster_from_pdf_tables(file_bytes, warnings, fn_start)
+    elif lines_data:
+        warnings.extend(text_warnings)
 
     if not lines_data:
         warnings.append('No roster lines found in this file.')
@@ -386,6 +375,11 @@ _SWINGER_MAX_NCOLS = 22
 # variable-width day boxes, so the line number lands in col 0 and table width
 # varies page to page).
 _DATE_CELL_RE = re.compile(r'^\d{1,2}/\d{1,2}/\d{4}$')
+_DATE_GLYPH_RE = re.compile(r'(?<!\d)\d{1,2}/\d{1,2}/\d{4}(?!\d)')
+
+
+class _RosterDateHeaderError(ValueError):
+    pass
 
 # Regex that matches text that looks like a day-slot entry in an anchor row.
 # Used to determine whether col[2] is a crew name or the first day column.
@@ -538,26 +532,62 @@ def _clean_crew_name(raw: str) -> str:
     return s
 
 
-def _find_day_columns(table: list) -> tuple[list[int], int]:
-    """
-    Locate the date-header row of a roster table (cells like "4/10/2026").
-
-    Returns (day_col_indices, header_row_idx) — the 14 column indices whose
-    header cell is a date — or ([], -1) when the table has no date header
-    (e.g. the small per-shift boxes pdfplumber detects alongside the grid).
-    """
+def _find_day_columns(table: list, tbl_obj=None, fn_start: str | None = None) -> tuple[list[int], int]:
+    """Locate and validate the date header of a roster grid."""
     for ri, raw_row in enumerate(table):
         if not raw_row:
             continue
-        hits = [ci for ci, c in enumerate(raw_row)
-                if _DATE_CELL_RE.match(str(c or '').strip())]
-        if len(hits) >= 14:
-            return hits[:14], ri
+        dates = {ci: c.strip() for ci, c in enumerate(raw_row)
+                 if c and _DATE_CELL_RE.fullmatch(c.strip())}
+        if len(dates) < 2 and not ('Line' in raw_row and 'Crew' in raw_row):
+            continue
+        if len(dates) < 14 and tbl_obj is not None:
+            # The extractor sorts by x and can interleave an overlapping heading
+            # with a date. The original glyph stream keeps each text run intact.
+            for ci, cell in enumerate(tbl_obj.rows[ri].cells):
+                if cell is None or ci in dates:
+                    continue
+                x0, top, x1, bottom = cell
+                glyphs = ''.join(ch['text'] for ch in tbl_obj.page.chars
+                                 if x0 <= (ch['x0'] + ch['x1']) / 2 < x1
+                                 and top <= (ch['top'] + ch['bottom']) / 2 < bottom)
+                matches = _DATE_GLYPH_RE.findall(glyphs)
+                if len(matches) == 1:
+                    dates[ci] = matches[0]
+
+        columns = sorted(dates)
+        try:
+            days = [datetime.strptime(dates[ci], '%d/%m/%Y') for ci in columns]
+        except ValueError as exc:
+            raise _RosterDateHeaderError('The roster has an invalid date column.') from exc
+        if (len(days) != 14
+                or (fn_start and days[0].date().isoformat() != fn_start)
+                or any((day - days[0]).days != i for i, day in enumerate(days))):
+            raise _RosterDateHeaderError('Could not verify 14 consecutive roster date columns.')
+        return columns, ri
     return [], -1
 
 
+def _extract_without_strikes(tbl_obj, page, table: list) -> list:
+    strikes = [r for r in page.rects if r['fill'] and 0 < r['height'] <= 0.6]
+    if not strikes:
+        return table
+
+    def keep(obj):
+        if obj['object_type'] != 'char' or not obj['text'].strip():
+            return True
+        x = (obj['x0'] + obj['x1']) / 2
+        height = obj['bottom'] - obj['top']
+        # Underlines and borders don't cross the middle of the glyph.
+        return not any(r['x0'] <= x <= r['x1']
+                       and obj['top'] + 0.3 * height <= (r['top'] + r['bottom']) / 2
+                       <= obj['top'] + 0.7 * height for r in strikes)
+
+    return type(tbl_obj)(page.filter(keep), tbl_obj.cells).extract()
+
+
 def _process_dynamic_table(
-    tbl_obj: object, table: list, page: object,
+    table: list,
     day_cols: list[int], date_row_idx: int,
     lines_data: dict, crew_names: dict, warnings: list[str],
 ) -> None:
@@ -577,12 +607,6 @@ def _process_dynamic_table(
             ot_col = ci
             break
 
-    struck = (
-        _build_struck_set(tbl_obj, page)
-        if tbl_obj is not None
-        else frozenset()
-    )
-
     groups: list[dict] = []
     current: dict | None = None
     min_day_col = day_cols[0]
@@ -590,17 +614,14 @@ def _process_dynamic_table(
     for ri, raw_row in enumerate(table):
         if not raw_row or ri <= date_row_idx:
             continue
-        cells = [
-            ('' if (ri, ci) in struck and ci >= min_day_col else str(c or '').strip())
-            for ci, c in enumerate(raw_row)
-        ]
+        cells = [str(c or '').strip() for c in raw_row]
         while len(cells) <= ot_col:
             cells.append('')
 
         # The line number sits in col 0 or col 1 depending on whether the
         # printed grid has a leading spacer column — scan the first few cells.
         line_col: int | None = None
-        for ci in range(min(4, len(cells))):
+        for ci in range(min(4, min_day_col)):
             if re.match(r'^\d{1,3}$', cells[ci]) and int(cells[ci]) in _VALID_LINES:
                 line_col = ci
                 break
@@ -660,7 +681,7 @@ def _process_dynamic_table(
 
 
 def _parse_roster_from_pdf_tables(
-    file_bytes: bytes, warnings: list[str],
+    file_bytes: bytes, warnings: list[str], fn_start: str | None = None,
 ) -> tuple[dict, dict]:
     """
     Parse the Sydney Trains "Intercity Drivers Roster" PDF using pdfplumber's
@@ -690,10 +711,8 @@ def _parse_roster_from_pdf_tables(
       • Continuation rows — cells[1] is empty; carry split diagram/location tokens
         and the back half of long crew names.
 
-    Cells whose content is visually struck through (person didn't show up) are
-    treated as empty → OFF.  Detection uses character text colour (grey ⇒ struck);
-    restricted to day columns only so line-number / crew-name greyed-out alternating
-    row styling isn't mistaken for strikethrough.
+    Dated grids remove crossed-out glyphs before extracting names and duties.
+    Headerless legacy grids retain the day-cell text-colour heuristic.
     """
     if pdfplumber is None:
         return {}, {}
@@ -728,10 +747,15 @@ def _parse_roster_from_pdf_tables(
                     # Newer print runs vary the grid (no leading spacer col,
                     # variable-width day boxes), so locate the 14 day columns
                     # from the date header row instead of fixed anchors.
-                    day_cols, date_row_idx = _find_day_columns(table)
+                    try:
+                        day_cols, date_row_idx = _find_day_columns(table, tbl_obj, fn_start)
+                    except _RosterDateHeaderError as exc:
+                        raise _RosterDateHeaderError(f'Page {page.page_number}: {exc}') from exc
                     if day_cols:
+                        if tbl_obj is not None:
+                            table = _extract_without_strikes(tbl_obj, page, table)
                         _process_dynamic_table(
-                            tbl_obj, table, page, day_cols, date_row_idx,
+                            table, day_cols, date_row_idx,
                             lines_data, crew_names, warnings,
                         )
                         continue
@@ -856,8 +880,10 @@ def _parse_roster_from_pdf_tables(
                                 f'Line {line_num}: no day entries found — skipped.'
                             )
 
+    except _RosterDateHeaderError:
+        raise
     except Exception as exc:
-        warnings.append(f'Table-extraction pass failed: {exc}')
+        raise ValueError(f'Roster table extraction failed: {exc}') from exc
 
     return lines_data, crew_names
 

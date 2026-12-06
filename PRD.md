@@ -1,7 +1,7 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.62
+**Version:** 3.63
 **Date:** June 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
@@ -359,11 +359,13 @@ The parser MUST recognise both fortnight-date phrasings used by the various sour
 
 #### 6.5.2 Printed-PDF table extraction (v3.14)
 
-The depot's printed "Intercity Drivers Roster" PDF cannot be parsed by the text-regex approach used for ZIP exports because crew names sit between the line number and the day entries (so the regex `^<line#>\s+(?:OFF|ADO|HH:MM)` never matches). The parser MUST therefore fall back to **pdfplumber table extraction** (`page.find_tables` with `vertical_strategy='lines'` / `horizontal_strategy='lines'`) when the text-regex pass returns zero lines.
+The depot's printed fortnight "Intercity Drivers Roster" PDF MUST use **pdfplumber table extraction** (`page.find_tables` with `vertical_strategy='lines'` / `horizontal_strategy='lines'`) even if the text-regex pass finds partial rows. ZIP exports still use the text-regex parser.
 
-**Multi-row logical lines.** Each printed roster line occupies multiple pdfplumber rows — an **anchor row** whose `cells[1]` is the line number, followed by one or more **continuation rows** whose `cells[1]` is empty. The parser MUST group anchor + following continuation rows into a single logical line before extracting day cells.
+**Multi-row logical lines.** The parser MUST group each anchor row (identified by its line number before the first day column) and its following continuation rows into a single logical line before extracting day cells.
 
-**Four supported table layouts.** The parser MUST auto-detect both the table layout (main vs swinger) and the presence of a crew-name column:
+**Dated grids.** The parser MUST locate the 14 consecutive day columns from each grid's date header, using PDF glyph positions to recover dates that overlap other header text. A recognizable date header that cannot be resolved to 14 consecutive dates MUST fail the import before any roster is saved. The overtime column is not a roster day.
+
+**Four legacy layouts for grids without a date header.** The parser MUST auto-detect both the table layout (main vs swinger) and the presence of a crew-name column:
 
 | Layout | Cols | Day anchors (0-based) | O/T col |
 |--------|------|----------------------|---------|
@@ -389,11 +391,9 @@ Detection rules:
 
 Some printed rosters show a crew member's days struck through to indicate they didn't show up for the duty (cf. user's example: line 207 with "Off Roster"-annotated cells). The parser MUST treat struck-through day cells as OFF.
 
-**Detection (text-colour brightness).** For each cell, the parser averages the non-stroking colour of all glyph characters inside the cell bounding box. Cells whose average brightness is ≥ 0.35 (mid-grey or lighter, i.e. visibly faded vs solid black at 0.0) are considered struck.
+**Detection (dated grids).** Remove only glyphs crossed through the middle by thin filled strike marks before extracting cell text. This preserves active names and duties in the same cell and avoids confusing underlines, table borders, or text colour with cancellation. A canceled duty with no active replacement is OFF.
 
-**Day-column restriction (critical).** Strikethrough blanking MUST only be applied to **day columns** (`col_idx ≥ 3` with crew, or `≥ 2` without). The line-number column (col 1) and crew-name column (col 2) commonly use grey ink as **alternating-row styling** (every fourth row), which produced false positives that silently erased valid line numbers (lines 8, 18, 19, 205, 209, 212 in the depot's reference PDF). The fix is mandatory for any future strikethrough heuristic.
-
-Vector-line-based strikethrough detection (looking for horizontal lines passing through cells) was attempted in development but produced false positives from the table grid itself (mid-row separator lines between continuation rows of a logical line fall geometrically inside adjacent cells). The text-colour approach is the chosen authoritative method.
+**Legacy grids without a date header** retain the previous faded-text detection for day cells only, not for line numbers or crew names.
 
 #### 6.5.4 Crew-name extraction (v3.14)
 
@@ -1231,6 +1231,7 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 3.63 | December 2026 | **Keep printed fortnight duties on the correct dates.** Recover overlapped date headers, reject ambiguous date mappings, and exclude crossed-out crew and duty text. |
 | 3.62 | November 2026 | **Remove placeholder chart rows.** Display only diagrams in the active assoc/unassoc chart. |
 | 3.61 | November 2026 | **Reconstruct photographed chart rows from OCR positions.** Keep distance and payment values aligned even when table borders split OCR text lines. |
 | 3.60 | November 2026 | **Restore browser OCR for chart photos.** The server parses and publishes the extracted rows, retaining distance and build-up fields without requiring a server OCR executable for browser-supported images. |
