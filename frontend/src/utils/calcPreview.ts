@@ -96,11 +96,8 @@ function getShiftClass(aS: number): 'night' | 'early' | 'afternoon' | null {
   return null;
 }
 
-function addLoadingEligible(aS: number, aE: number, dow: number, isPh: boolean): boolean {
-  const s = aS % 1440;
-  const e = aE % 1440;
-  const inWin = (m: number) => m >= 61 && m <= 239;
-  return !isPh && dow >= 1 && dow <= 5 && (inWin(s) || inWin(e));
+function addLoadingEligible(minutes: number, dow: number, isPh: boolean): boolean {
+  return !isPh && dow >= 1 && dow <= 5 && minutes >= 61 && minutes <= 239;
 }
 
 // ─── Per-day preview ──────────────────────────────────────────────
@@ -294,7 +291,6 @@ export function previewDay(
         const penName = sc === 'night' ? 'Night Shift Dvrs/Grds Hrl' : sc === 'early' ? 'Morning Shift Dvrs/Grds H' : 'Afternoon Shift Dvrs/Grds';
         components.push({ name: penName, ea: `Item ${sc === 'night' ? 7 : sc === 'early' ? 8 : 6} Sch.4B`, code: penCode, hrs: `${penH.toFixed(2)} hrs`, rate: `$${penRate.toFixed(5)}/hr`, amount: r2(penH * penRate), cls: 'pen-row', date: day.date });
       }
-      if (addLoadingEligible(win.aS, win.aE, day.dow, isPH)) { components.push({ name: 'Special Loading Drvs/Grds', ea: 'Cl. 134.4', code: codes.add_load || '1470', hrs: '1 shift', rate: `$${cfg.add_loading.toFixed(5)} flat`, amount: r2(cfg.add_loading), cls: 'pen-row', date: day.date }); }
     }
 
     // ── Post-midnight (next day rates) ─────────────────────────────
@@ -462,14 +458,17 @@ export function previewDay(
           amount: r2(penH * penRate), cls: 'pen-row', date: day.date,
         });
       }
-      if (addLoadingEligible(win.aS, win.aE, day.dow, isPH)) {
-        components.push({
-          name: 'Special Loading Drvs/Grds', ea: 'Cl. 134.4', code: codes.add_load || '1470',
-          hrs: '1 shift', rate: `$${cfg.add_loading.toFixed(5)} flat`,
-          amount: r2(cfg.add_loading), cls: 'pen-row', date: day.date,
-        });
-      }
     }
+  }
+
+  const endDow = win.aE >= 1440 ? (day.dow + 1) % 7 : day.dow;
+  const endPh = win.aE >= 1440 ? nextPh : isPH;
+  if (addLoadingEligible(win.aS, day.dow, isPH) || addLoadingEligible(win.aE % 1440, endDow, endPh)) {
+    components.push({
+      name: 'Special Loading Drvs/Grds', ea: 'Cl. 134.4', code: codes.add_load || '1470',
+      hrs: '1 shift', rate: `$${cfg.add_loading.toFixed(5)} flat`,
+      amount: r2(cfg.add_loading), cls: 'pen-row', date: day.date,
+    });
   }
 
   // 1496 Cl. 143.5 / Item 12 Sch.4B — flat $14.55 when actual shift > 10h and ≤ 16h

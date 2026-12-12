@@ -191,12 +191,8 @@ def _get_shift_class(a_s: int, a_e: int) -> Optional[str]:
     return None
 
 
-def _add_loading_eligible(a_s: int, a_e: int, dow: int, is_ph: bool) -> bool:
-    """Cl. 134.4 Item 9: weekday Mon-Fri, sign-on OR sign-off in 01:01–03:59, NOT PH."""
-    s_min = a_s % 1440
-    e_min = a_e % 1440
-    in_win = lambda m: 61 <= m <= 239
-    return (not is_ph) and (1 <= dow <= 5) and (in_win(s_min) or in_win(e_min))
+def _add_loading_eligible(minutes: int, dow: int, is_ph: bool) -> bool:
+    return not is_ph and 1 <= dow <= 5 and 61 <= minutes <= 239
 
 
 # ─── Component constructor ──────────────────────────────────────────
@@ -436,11 +432,6 @@ def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
                 components.append(_comp(pen_code or '', pen_name, pen_clause,
                     f'{float(pen_h):.2f} hrs', f'${pen_rate:.5f}/hr',
                     pen_h * pen_rate, date=day.date, cls='pen-row'))
-            if _add_loading_eligible(a_s, a_e, day.dow, is_ph):
-                components.append(_comp(codes.add_load or '1470',
-                    'Special Loading Drvs/Grds', 'Cl. 134.4',
-                    '1 shift', f'${cfg.add_loading:.5f} flat',
-                    cfg.add_loading, date=day.date, cls='pen-row'))
 
         # ── Post-midnight (next day rates) ─────────────────────────
         if next_ph:
@@ -658,14 +649,17 @@ def compute_day(day: DayState, cfg: RateConfig, codes: PayrollCodes,
                     f'{float(pen_h):.2f} hrs', f'${pen_rate:.5f}/hr',
                     pen_h * pen_rate, date=day.date, cls='pen-row',
                 ))
-            # Item 9 (Cl. 134.4)
-            if _add_loading_eligible(a_s, a_e, day.dow, is_ph):
-                components.append(_comp(
-                    codes.add_load or '1470',
-                    'Special Loading Drvs/Grds', 'Cl. 134.4',
-                    '1.00 hrs', f'${cfg.add_loading:.5f}/hr',
-                    cfg.add_loading, date=day.date, cls='pen-row',
-                ))
+
+    # Item 9 checks each actual endpoint's date, independently of the pay split.
+    end_dow = (day.dow + 1) % 7 if a_e >= 1440 else day.dow
+    end_ph = next_ph if a_e >= 1440 else is_ph
+    if (_add_loading_eligible(a_s, day.dow, is_ph)
+            or _add_loading_eligible(a_e % 1440, end_dow, end_ph)):
+        components.append(_comp(
+            codes.add_load or '1470', 'Special Loading Drvs/Grds', 'Cl. 134.4',
+            '1 shift', f'${cfg.add_loading:.5f} flat',
+            cfg.add_loading, date=day.date, cls='pen-row',
+        ))
     
     build_up = _assoc_build_up(day, win['eff_e'] - win['eff_s'], B, codes, components, flags)
     

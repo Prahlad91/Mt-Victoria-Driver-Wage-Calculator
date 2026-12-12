@@ -54,6 +54,21 @@ class TestEARounding:
         assert round_hrs_ea(8.0) == 8
 
 
+@pytest.mark.parametrize("dow, cm, next_ph, expected", [
+    (5, True, False, False),   # Friday to Saturday
+    (5, False, False, False),  # Same shift, overnight inferred from the actual times
+    (0, True, False, True),    # Sunday to Monday
+    (0, True, True, False),    # Sunday to a Monday public holiday
+    (4, True, False, True),    # Thursday to Friday
+])
+def test_overnight_special_loading_uses_sign_off_date(cfg, codes, dow, cm, next_ph, expected):
+    day = make_day(a_start="18:00", a_end="02:00", dow=dow, cm=cm)
+    result = compute_day(day, cfg, codes, next_ph=next_ph, next_dow=(dow + 1) % 7)
+    assert [c.amount for c in result.components if c.code == "1470"] == (
+        [r2(cfg.add_loading)] if expected else []
+    )
+
+
 # ─── KM credit table (Cl. 146.4) ─────────────────────────────────────────── PRD §5.5
 
 class TestKmCredit:

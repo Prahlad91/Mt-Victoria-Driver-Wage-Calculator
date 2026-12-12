@@ -1,8 +1,8 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.63
-**Date:** June 2026
+**Version:** 3.64
+**Date:** December 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
 
@@ -153,7 +153,7 @@ The v3.19 fix changes the OT tier-1 boundary from 2.0 → **3.0** hours in both 
 - Item 6 (Afternoon): $4.84/hr — payroll code **1485** (default set v3.18) — sign-on at or after 10:00 and before 18:00 (this guarantees the first 8h of ordinary time ends after 18:00); triggering is based on when ordinary time ends, NOT on actual sign-off
 - Item 7 (Night): $5.69/hr — payroll code **1487** — commences at or between 18:00 and 03:59
 - Item 8 (Early morning): $4.84/hr — payroll code **1483** — commences at or between 04:00 and 05:30
-- Item 9 (Additional loading): $5.69 flat/shift — payroll code **1470** — sign on/off 01:01–03:59 Mon–Fri only
+- Item 9 (Special Loading, Cl. 134.4): payroll code **1470**, paid once per qualifying shift at the configured flat rate. Test actual sign-on and sign-off separately: at least one must fall between **01:01 and 03:59 inclusive** on its own **Monday–Friday, non-public-holiday** calendar date. A Friday 18:00–Saturday 02:00 shift does not qualify; a Sunday 18:00–Monday 02:00 shift qualifies if Monday is not a public holiday. Standalone overtime shifts (WOBOD) do not qualify.
 - Rounding (Cl. 134.3(b)): <30 min disregarded; 30–59 min = 1 hr
 - Not payable Sat/Sun/PH (Cl. 134.3(a))
 - **Penalty class is determined by the actual sign-on time, regardless of the Claim lift-up/layback setting** — the class depends on when the driver physically signs on, not the effective window.
@@ -319,10 +319,9 @@ Three distinct roster/schedule documents exist, all in the same ZIP-based format
 ### 6.2 Roster lookup rules (FR-R1)
 
 **Lines 1–22 (permanent lines):**
-1. Look up master roster → get diagram name for each of the 14 days
+1. Use the uploaded fortnight roster if it contains the selected line and its start date matches the selected fortnight. Otherwise, use the master roster if it contains the line, then fall back to built-in roster data. Undated legacy uploads are not subject to the date comparison.
 2. Look up weekday or weekend schedule (based on day-of-week) → get sign-on, sign-off, KMs
-3. Display roster source badge: **"✓ Master roster"**
-4. Fallback: if master roster not uploaded, use built-in `roster.json` data
+3. Display the badge for the source actually used.
 
 **Lines 201–214 (swinger lines):**
 1. Look up **fortnight roster** → get diagram name for each of the 14 days
@@ -346,9 +345,9 @@ When a weekday or weekend schedule is uploaded:
 - Uploaded once per year; replaces built-in roster data for lines 1–22
 
 ### 6.5 Fortnight Roster upload (FR-U2)
-- Endpoint: `POST /api/parse-fortnight-roster`
+- Endpoints: `POST /api/parse-fortnight-roster` for parsing without saving; `POST /api/upload-fortnight-roster` for the Setup upload, which saves the parsed result for the current browser session.
 - Accepts: the same ZIP/PDF formats as master roster **plus** the printed "Intercity Drivers Roster" PDF (the depot's published-each-fortnight document).
-- Used exclusively for swinger lines 201–214 (which are mandatory-from-fortnight-roster per §6.2).
+- Required for swinger lines 201–214 and preferred for matching permanent lines 1–22 (see §6.2).
 - Uploaded at the start of each fortnight.
 
 #### 6.5.1 Roster-date detection (v3.14)
@@ -363,7 +362,7 @@ The depot's printed fortnight "Intercity Drivers Roster" PDF MUST use **pdfplumb
 
 **Multi-row logical lines.** The parser MUST group each anchor row (identified by its line number before the first day column) and its following continuation rows into a single logical line before extracting day cells.
 
-**Dated grids.** The parser MUST locate the 14 consecutive day columns from each grid's date header, using PDF glyph positions to recover dates that overlap other header text. A recognizable date header that cannot be resolved to 14 consecutive dates MUST fail the import before any roster is saved. The overtime column is not a roster day.
+**Dated grids.** The parser MUST locate 14 consecutive calendar dates in left-to-right order on each grid, using PDF glyph positions to recover dates that overlap other header text. If the document declares a fortnight start, the first column MUST match it. The overtime column is not a roster day. A recognizable date header that fails validation MUST produce a page-specific upload error and MUST NOT replace the saved roster or fall back to fixed day columns.
 
 **Four legacy layouts for grids without a date header.** The parser MUST auto-detect both the table layout (main vs swinger) and the presence of a crew-name column:
 
@@ -389,7 +388,7 @@ Detection rules:
 
 #### 6.5.3 Strikethrough handling (v3.14)
 
-Some printed rosters show a crew member's days struck through to indicate they didn't show up for the duty (cf. user's example: line 207 with "Off Roster"-annotated cells). The parser MUST treat struck-through day cells as OFF.
+Crossed-out duties MUST NOT be imported as active work. If the same cell contains an active replacement, keep that replacement.
 
 **Detection (dated grids).** Remove only glyphs crossed through the middle by thin filled strike marks before extracting cell text. This preserves active names and duties in the same cell and avoids confusing underlines, table borders, or text colour with cancellation. A canceled duty with no active replacement is OFF.
 
@@ -407,6 +406,16 @@ When the table has a crew-name column (`has_crew_col = True`), the parser MUST e
 #### 6.5.5 First-occurrence-wins de-duplication
 
 A line may appear on multiple pages of the printed PDF. The parser MUST use the **first occurrence** (page-order) for each line number and ignore subsequent re-occurrences.
+
+#### 6.5.6 Recovering an import made before the v3.63 parser fix
+
+A parser deployment does not reprocess previously saved roster uploads or refresh a roster line already loaded in Daily Entry. To replace a misaligned import:
+
+1. In **Setup → Fortnight Roster**, re-upload the original PDF. Confirm the date range shown on the upload card matches the document.
+2. Set **Fortnight start** to the roster's first Sunday if Setup selected a different date, then select the line and click **Load roster line**.
+3. Compare the loaded duties with the PDF before relying on the pay calculation. For the 18–31 October 2026 roster, line 13's 11:16–20:50 duty belongs to **19 October**, not 20 October. On the last page, line 209's 14:27–23:10 duty belongs to **31 October**.
+
+If the upload reports a date-header error, do not rely on the old import for that fortnight. Keep the original PDF and report the page named in the error so the layout can be checked.
 
 ### 6.6 Schedule upload (FR-U3) — weekday or weekend
 
@@ -498,6 +507,8 @@ The frontend stores a `mvwc_cache_version` key in localStorage. On app load, if 
 | `LS_AC` | `mvwc_assoc_chart` | Assoc/un-assoc chart parser changes |
 
 v3.10 introduced the mechanism (initially clearing `LS_WD` + `LS_WE` only after the v3.8 column-aware schedule parser fix). v3.16 extended it to also clear `LS_MR` and `LS_FR` after the v3.14 roster-anchor / strikethrough / crew-name parser changes — a v3.14/v3.15 user with a stale pre-fix fortnight roster in `LS_FR` was still seeing the shifted-day output because the roster cache had never been invalidated.
+
+Browser cache invalidation alone does not replace a server-saved parse: the app can retrieve the old payload again. The v3.63 release does not migrate saved uploads; use the re-upload procedure in §6.5.6.
 
 ### 6.11 Assoc / Un-assoc Payments Chart upload (FR-U7) — new v3.12
 
@@ -1231,7 +1242,8 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
-| 3.63 | December 2026 | **Keep printed fortnight duties on the correct dates.** Recover overlapped date headers, reject ambiguous date mappings, and exclude crossed-out crew and duty text. |
+| 3.64 | December 2026 | **Special Loading uses the date of the qualifying time.** Code 1470 is not paid for a Saturday sign-off merely because the shift started Friday. The live preview and final calculation apply the same rule. |
+| 3.63 | December 2026 | **Keep printed fortnight duties on the correct dates.** Recover overlapped date headers, reject ambiguous date mappings, and exclude crossed-out crew and duty text. Re-upload the original PDF and reload the line to correct a previously saved import (§6.5.6). |
 | 3.62 | November 2026 | **Remove placeholder chart rows.** Display only diagrams in the active assoc/unassoc chart. |
 | 3.61 | November 2026 | **Reconstruct photographed chart rows from OCR positions.** Keep distance and payment values aligned even when table borders split OCR text lines. |
 | 3.60 | November 2026 | **Restore browser OCR for chart photos.** The server parses and publishes the extracted rows, retaining distance and build-up fields without requiring a server OCR executable for browser-supported images. |
