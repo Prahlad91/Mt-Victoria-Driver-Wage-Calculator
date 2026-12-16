@@ -1,7 +1,7 @@
 # Product Requirements Document
 # Mt Victoria Driver Wage Calculator
 
-**Version:** 3.64
+**Version:** 3.65
 **Date:** December 2026
 **Author:** Prahlad Modi (Mt Victoria depot, Sydney Trains)
 **Status:** Active — governs all development on this repository
@@ -151,7 +151,7 @@ The v3.19 fix changes the OT tier-1 boundary from 2.0 → **3.0** hours in both 
 
 ### 5.4 Shift penalties (Sch. 4B / Cl. 134.3)
 - Item 6 (Afternoon): $4.84/hr — payroll code **1485** (default set v3.18) — sign-on at or after 10:00 and before 18:00 (this guarantees the first 8h of ordinary time ends after 18:00); triggering is based on when ordinary time ends, NOT on actual sign-off
-- Item 7 (Night): $5.69/hr — payroll code **1487** — commences at or between 18:00 and 03:59
+- Item 7 (Night): payroll code **1487** — commences at or between 18:00 and 03:59. For an eligible overnight night shift, calculate the penalty from the first eight hours of actual work, excluding weekend and public-holiday portions. A lift-up/layback claim does not move the start of that eight-hour window for the penalty; it still applies to the separate ordinary pay and overtime calculation.
 - Item 8 (Early morning): $4.84/hr — payroll code **1483** — commences at or between 04:00 and 05:30
 - Item 9 (Special Loading, Cl. 134.4): payroll code **1470**, paid once per qualifying shift at the configured flat rate. Test actual sign-on and sign-off separately: at least one must fall between **01:01 and 03:59 inclusive** on its own **Monday–Friday, non-public-holiday** calendar date. A Friday 18:00–Saturday 02:00 shift does not qualify; a Sunday 18:00–Monday 02:00 shift qualifies if Monday is not a public holiday. Standalone overtime shifts (WOBOD) do not qualify.
 - Rounding (Cl. 134.3(b)): <30 min disregarded; 30–59 min = 1 hr
@@ -1242,6 +1242,7 @@ Aggregated list of all audit flags across the fortnight, coloured amber for ALER
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 3.65 | December 2026 | **Overnight night penalty uses actual hours.** Lift-up/layback no longer reduces next-day code 1487 by counting unworked scheduled minutes against its eight-hour limit. |
 | 3.64 | December 2026 | **Special Loading uses the date of the qualifying time.** Code 1470 is not paid for a Saturday sign-off merely because the shift started Friday. The live preview and final calculation apply the same rule. |
 | 3.63 | December 2026 | **Keep printed fortnight duties on the correct dates.** Recover overlapped date headers, reject ambiguous date mappings, and exclude crossed-out crew and duty text. Re-upload the original PDF and reload the line to correct a previously saved import (§6.5.6). |
 | 3.62 | November 2026 | **Remove placeholder chart rows.** Display only diagrams in the active assoc/unassoc chart. |

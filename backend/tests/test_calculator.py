@@ -69,6 +69,16 @@ def test_overnight_special_loading_uses_sign_off_date(cfg, codes, dow, cm, next_
     )
 
 
+@pytest.mark.parametrize("dow, next_ph, expected_hours", [(1, False, ["2.00 hrs"]), (5, False, []), (1, True, [])])
+def test_overnight_night_penalty_uses_actual_hours(cfg, codes, dow, next_ph, expected_hours):
+    day = make_day(r_start="16:16", r_end="00:16", a_start="18:00", a_end="02:00", dow=dow, cm=True)
+    result = compute_day(day, cfg, codes, next_ph=next_ph, next_dow=dow + 1)
+    assert [c.hrs for c in result.components if c.code == "1487" and "(next day)" in c.name] == expected_hours
+    assert result.hours == 9.73
+    if expected_hours:
+        assert [c.hrs for c in result.components if c.code == "1026"] == ["1.73 hrs"]
+
+
 # ─── KM credit table (Cl. 146.4) ─────────────────────────────────────────── PRD §5.5
 
 class TestKmCredit:
